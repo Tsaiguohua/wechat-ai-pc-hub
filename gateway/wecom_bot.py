@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import time
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
@@ -88,7 +89,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "list_blog_articles", "description": "列博客已发布文章与草稿", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "publish_blog_article", "description": "排版存草稿(draft)或上线发布(publish)博客文章", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "content_markdown": {"type": "string"}, "topic": {"type": "string", "enum": ["embedded", "linux", "cpp", "edge-ai"], "default": "linux"}, "description": {"type": "string", "default": ""}, "slug": {"type": "string"}, "mode": {"type": "string", "enum": ["publish", "draft"], "default": "draft"}, "archive_memo_ids": {"type": "array", "items": {"type": "integer"}, "default": []}}, "required": ["title", "content_markdown"]}}},
     {"type": "function", "function": {"name": "search_knowledge_base", "description": "全文检索博客5套知识库与文章", "parameters": {"type": "object", "properties": {"q": {"type": "string"}, "library": {"type": "string", "enum": ["embedded", "interview", "edge-ai", "cpp-book", "c-oop-embedded", "articles"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 6}}, "required": ["q"]}}},
-    {"type": "function", "function": {"name": "read_kb_page", "description": "按page_id读取知识库正文", "parameters": {"type": "object", "properties": {"page_id": {"type": "integer"}}, "required": ["page_id"]}}},
+    {"type": "function", "function": {"name": "read_kb_page", "description": "按字符串page_id读取知识库正文(支持offset翻页)", "parameters": {"type": "object", "properties": {"page_id": {"type": "string", "description": "搜索返回的完整page_id字符串"}, "offset": {"type": "integer", "minimum": 0, "default": 0}}, "required": ["page_id"]}}},
     {"type": "function", "function": {"name": "web_search", "description": "全球联网搜索中英文新闻/技术/金融资讯", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "海外资讯用英文关键词更佳"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4}, "topic": {"type": "string", "enum": ["general", "news", "finance"], "default": "general"}, "days": {"type": "integer", "minimum": 1, "maximum": 30}}, "required": ["query"]}}},
     {"type": "function", "function": {"name": "fetch_webpage", "description": "提取公开/海外网页正文", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer", "minimum": 500, "maximum": 15000, "default": 6000}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "pc_list_files", "description": "列电脑目录内容", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean", "default": False}, "max_entries": {"type": "integer", "default": 100}}, "required": ["path"]}}},
@@ -330,8 +331,11 @@ async def _tool_search_kb(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _tool_read_kb_page(args: dict[str, Any]) -> dict[str, Any]:
-    pid = int(args["page_id"])
-    return await _call_blog_kb("GET", f"/api/kb/page/{pid}", write=False)
+    pid = urllib.parse.quote(str(args["page_id"]).strip(), safe="")
+    params: dict[str, Any] = {}
+    if args.get("offset"):
+        params["offset"] = int(args["offset"])
+    return await _call_blog_kb("GET", f"/api/kb/page/{pid}", write=False, params=params or None)
 
 
 async def _tool_archive_memos(args: dict[str, Any]) -> dict[str, Any]:
@@ -818,8 +822,8 @@ async def _run_deepseek_agent(
         req_timeout = 90.0
     else:
         model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
-        max_tokens = 800
-        req_timeout = 45.0
+        max_tokens = 1500
+        req_timeout = 60.0
     if not api_key:
         msg = "尚未配置 DEEPSEEK_API_KEY，暂时只能使用「状态 / 睡眠 / 健康 / 随手记 内容 / 日志 / 帮助」零费用快捷指令。"
         if on_chunk is not None:
@@ -1040,6 +1044,82 @@ async def _run_deepseek_agent(
                             "content": serialized,
                         }
                     )
+
+            # 若连续 6 轮工具调用仍未直接吐出最终总结，强制关闭 tool_choice 走最终汇总（保留前缀缓存）
+            if not final_reply:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "请停止继续调用工具，直接根据上面已检索到的知识库或工具结果给用户做出清晰完整的中文总结。",
+                    }
+                )
+                pending_buf = ""
+                sum_parts: list[str] = []
+                async with client.stream(
+                    "POST",
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "tools": TOOLS_SCHEMA,
+                        "tool_choice": "none",
+                        "temperature": 0.3,
+                        "max_tokens": max_tokens,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    },
+                ) as resp:
+                    if resp.status_code == 200:
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except Exception:
+                                continue
+                            usage = chunk.get("usage")
+                            if isinstance(usage, dict):
+                                total_hit += int(usage.get("prompt_cache_hit_tokens", 0))
+                                total_miss += int(usage.get("prompt_cache_miss_tokens", 0))
+                                total_out += int(usage.get("completion_tokens", 0))
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            c_piece = (choices[0].get("delta") or {}).get("content")
+                            if isinstance(c_piece, str) and c_piece:
+                                sum_parts.append(c_piece)
+                                if on_chunk is not None:
+                                    pending_buf += c_piece
+                                    stripped_buf = pending_buf.strip()
+                                    in_code_fence = (pending_buf.count("```") % 2) != 0
+                                    elapsed = time.monotonic() - float(stream_state["last_send_ts"])
+                                    if (
+                                        not in_code_fence
+                                        and stripped_buf
+                                        and elapsed >= 1.5
+                                        and (
+                                            (len(stripped_buf) >= 180 and pending_buf.endswith("\n\n"))
+                                            or (len(stripped_buf) >= 360 and pending_buf.endswith("\n"))
+                                        )
+                                    ):
+                                        if hint_task and not hint_task.done():
+                                            hint_task.cancel()
+                                        await _emit(stripped_buf, is_hint=False)
+                                        pending_buf = ""
+                final_reply = "".join(sum_parts).strip()
+                if final_reply and on_chunk is not None:
+                    if hint_task and not hint_task.done():
+                        hint_task.cancel()
+                    tail_out = pending_buf.strip()
+                    if tail_out:
+                        await _emit(tail_out, is_hint=False)
+                    elif not stream_state["content_sent"]:
+                        await _emit(final_reply, is_hint=False)
     finally:
         if hint_task and not hint_task.done():
             hint_task.cancel()
