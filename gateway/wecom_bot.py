@@ -49,11 +49,11 @@ HELP_TEXT = """【0费用秒回（不花余额）】
 - 待办 / 添加待办 交水电费 / 完成待办 1
 - 花了 35 咖啡 / 记账 28 午饭 / 本月账单 / 今日账单
 
-【自然语言直聊（DeepSeek 联网+全工具）】
+【自然语言直聊（DeepSeek V4.1-Flash + 29 工具）】
 - "每天早上9点半自动发我昨晚睡眠总结"
 - "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
-- "帮我搜今天海外 AI 圈动态并存为随手记"
-- 发送图片/截图：自动 OCR 识字提取并交由 AI 处理
+- "深度 帮我分析下这段代码漏洞"（单次切 V4-Pro 深度思考）
+- 发送图片/截图：自动调用原生视觉识图（本地 OCR 兜底）
 （改 C盘/读密钥/高危命令会自动拦截索要 6位动态码）"""
 
 # 静态不变的系统提示词（确保命中 DeepSeek 前缀缓存，切勿拼入动态时间或用户记忆）
@@ -697,11 +697,20 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
 
 # -------------------- 模式 B：DeepSeek Function Calling 自然语言助理 --------------------
 
+_PRO_MODE_RE = re.compile(r"^(?:深度思考|深度|pro)(?:\s*[:：,，]\s*|\s+)(.+)$", re.I | re.S)
 
-async def _run_deepseek_agent(user_id: str, text: str) -> str:
+
+async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) -> str:
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    if use_pro:
+        model = os.getenv("DEEPSEEK_PRO_MODEL", "deepseek-v4-pro").strip() or "deepseek-v4-pro"
+        max_tokens = 2400
+        req_timeout = 90.0
+    else:
+        model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        max_tokens = 800
+        req_timeout = 45.0
     if not api_key:
         return "尚未配置 DEEPSEEK_API_KEY，暂时只能使用「状态 / 睡眠 / 健康 / 随手记 内容 / 日志 / 帮助」零费用快捷指令。"
 
@@ -725,7 +734,7 @@ async def _run_deepseek_agent(user_id: str, text: str) -> str:
     total_out = 0
 
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
             for _ in range(6):
                 resp = await client.post(
                     f"{base_url}/chat/completions",
@@ -736,7 +745,7 @@ async def _run_deepseek_agent(user_id: str, text: str) -> str:
                         "tools": TOOLS_SCHEMA,
                         "tool_choice": "auto",
                         "temperature": 0.3,
-                        "max_tokens": 800,
+                        "max_tokens": max_tokens,
                     },
                 )
                 if resp.status_code != 200:
@@ -786,8 +795,9 @@ async def _run_deepseek_agent(user_id: str, text: str) -> str:
         _CURRENT_USER_ID.reset(ctx_token)
 
     logger.info(
-        "DeepSeek usage user=%s cache_hit=%d cache_miss=%d completion=%d",
+        "DeepSeek usage user=%s model=%s cache_hit=%d cache_miss=%d completion=%d",
         user_id,
+        model,
         total_hit,
         total_miss,
         total_out,
@@ -798,11 +808,19 @@ async def _run_deepseek_agent(user_id: str, text: str) -> str:
 
     _append_history(user_id, "user", text)
     _append_history(user_id, "assistant", final_reply)
-    return final_reply
+    return f"[Pro深度模式]\n{final_reply}" if use_pro else final_reply
 
 
 async def _process_user_message(user_id: str, text: str) -> None:
     try:
+        clean = text.strip()
+        m_pro = _PRO_MODE_RE.match(clean)
+        if m_pro:
+            pro_query = m_pro.group(1).strip()
+            ai_reply = await _run_deepseek_agent(user_id, pro_query, use_pro=True)
+            await asyncio.to_thread(send_wechat_notification, "", ai_reply, user_id)
+            return
+
         fast_reply = await _try_fast_command(user_id, text)
         if fast_reply is not None:
             await asyncio.to_thread(send_wechat_notification, "", fast_reply, user_id)
@@ -845,8 +863,18 @@ async def _call_vision_api_optional(img_bytes: bytes, mime_type: str) -> str:
     v_key = os.getenv("VISION_API_KEY", "").strip()
     v_base = os.getenv("VISION_API_BASE", "").strip().rstrip("/")
     v_model = os.getenv("VISION_MODEL", "").strip()
+
+    # 若未单独配置视觉模型，默认直接复用 DEEPSEEK_API_KEY (DeepSeek-V4.1-Flash 原生支持多模态识图)
     if not (v_key and v_base and v_model):
-        return ""
+        reuse_ds = os.getenv("VISION_REUSE_DEEPSEEK", "true").strip().lower() not in {"0", "false", "no"}
+        ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        if reuse_ds and ds_key:
+            v_key = ds_key
+            v_base = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+            v_model = v_model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        else:
+            return ""
+
     b64 = base64.b64encode(img_bytes).decode("ascii")
     data_url = f"data:{mime_type or 'image/jpeg'};base64,{b64}"
     async with httpx.AsyncClient(timeout=45.0) as client:
@@ -859,7 +887,7 @@ async def _call_vision_api_optional(img_bytes: bytes, mime_type: str) -> str:
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": "请用精简中文总结这张图片里的关键文字、报错或内容，以便个人助手继续处理。"},
+                            {"type": "text", "text": "请用精简中文完整提取并描述这张图片里的画面内容、关键文字、金额或报错细节，以便个人助手继续处理。"},
                             {"type": "image_url", "image_url": {"url": data_url}},
                         ],
                     }

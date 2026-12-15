@@ -6,7 +6,7 @@
 个人微信 (微信插件)
     ↕ HTTPS (WXBizMsgCrypt AES-256-CBC 加解密)
 企业微信接收消息服务器 (http://YOUR_SERVER_PUBLIC_IP/wecom/callback -> Nginx :80 -> 127.0.0.1:8003)
-    ↕ 同一网关异步调度引擎 (FastAPI + DeepSeek-V3 + Tavily + Tesseract OCR + SQLite)
+    ↕ 同一网关异步调度引擎 (FastAPI + DeepSeek-V4.1-Flash/Pro + Tavily + Vision/OCR + SQLite)
 Tailscale WireGuard 点对点加密隧道 (100.64.x.x:8765)
     ↕ IP 白名单 + X-Agent-Secret 鉴权 + L1/L2/L3 策略引擎
 Windows 电脑本地代理 (MusePcAgent, pythonw.exe 静默守护)
@@ -31,10 +31,11 @@ Windows 电脑本地代理 (MusePcAgent, pythonw.exe 静默守护)
 1. **0-Token 极速快捷通道（`wecom_bot._try_fast_command`）**
    - 直接本地正则匹配日常高频指令：**状态 / 睡眠 / 健康 / 日志 / 10分钟后提醒我xxx / 任务 / 取消任务 / 记住 xxx / 记忆 / 待办 / 添加待办 / 完成待办 / 花了 35 咖啡 / 本月账单 / 随手记 xxx**。
    - **消耗 `0` API Token**，响应延迟 `< 200ms`。
-2. **DeepSeek 92% 前缀缓存命中设计**
-   - `SYSTEM_PROMPT` 与 29 个压缩版 `TOOLS_SCHEMA` 全程保持 **100% 静态不变**。
-   - 当前北京时间 `[北京时间 YYYY-MM-DD HH:MM]` 与 `[长期记忆: ...]`（上限 450 字符）统一追加到**最新一条 `user` 消息末尾**，不破坏前面约 3,000+ Token 的前缀缓存。
-   - 配合 30 分钟、最多 6 条短时对话滑动窗口，实测第 2 轮即可命中 3,072 / 3,312 Token（**约 92.8% 前缀缓存命中率**，输入成本直降约 90%）。
+2. **DeepSeek-V4.1-Flash 92.8% 前缀缓存命中与按需 Pro 切换**
+   - 日常对话默认配置 `DEEPSEEK_MODEL=deepseek-chat`（路由至 `DeepSeek-V4.1-Flash` 非思考档，避免无谓的思考推理 Token 开销）；支持通过消息前缀 `深度 ...` / `pro ...` 单次按需切入 `deepseek-v4-pro`。
+   - `SYSTEM_PROMPT` 与 29 个压缩版 `TOOLS_SCHEMA` 全程保持 **100% 静态不变**，当前北京时间与 `[长期记忆: ...]`（上限 450 字符）统一追加到最新一条 `user` 消息尾部。
+   - 配合 30 分钟、最多 6 条短时对话滑动窗口，实测第 2 轮即可命中 3,072 / 3,312 Token（**约 92.8% 前缀缓存命中率**，享缓存命中约 98% 折扣，闲时低至 0.02 元/百万 Token）。
+   - **原生视觉复用**：开启 `VISION_REUSE_DEEPSEEK=true`（默认）时，发图直接复用 `DEEPSEEK_API_KEY` 调起 `DeepSeek-V4.1-Flash` 视觉理解，并在接口异常或未启用时自动回退到本地 `tesseract-ocr`。
 
 ---
 
