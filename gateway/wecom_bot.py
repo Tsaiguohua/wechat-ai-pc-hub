@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from fastapi import HTTPException
 
 import file_parser
+import english_coach
 import hub_store
 from web_tools import fetch_webpage, web_search
 from wechat_notifier import download_wecom_media, send_wechat_file, send_wechat_notification
@@ -53,7 +54,10 @@ HELP_TEXT = """【0费用秒回（不花余额）】
 - 待办 / 添加待办 交水电费 / 完成待办 1
 - 花了 35 咖啡 / 记账 28 午饭 / 本月账单 / 今日账单
 
-【自然语言直聊（DeepSeek V4.1-Flash + 32 工具）】
+【180 天英语闭环（0 Token 快捷）】
+- 英语打卡 / 英语保底 / 英语进度 / 今日英语 / 英语复习 / 暂停英语 / 恢复英语
+
+【自然语言直聊（DeepSeek V4.1-Flash + 33 工具）】
 - "每天早上9点半自动发我昨晚睡眠总结"
 - "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
 - "截个屏看看我电脑当前弹窗报什么错"
@@ -113,6 +117,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "manage_memory", "description": "保存/查看/删除用户长期个人记忆", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete"]}, "content": {"type": "string"}, "category": {"type": "string", "default": "general"}, "mem_id": {"type": "integer"}, "keyword": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_todo", "description": "管理待办事项(添加/列出/完成/删除)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "done", "delete"]}, "content": {"type": "string"}, "due_hint": {"type": "string"}, "todo_id": {"type": "integer"}, "keyword": {"type": "string"}, "include_done": {"type": "boolean", "default": False}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_expense", "description": "记账/查看消费统计/删除账目", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "summary", "delete"]}, "amount": {"type": "number"}, "note": {"type": "string"}, "category": {"type": "string"}, "period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "month"}, "expense_id": {"type": "integer"}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "manage_english_study", "description": "记录180天英语学习打卡(完整70m/保底15m/自定义时长)、查询进度统计、获取今日语料包、触发艾宾浩斯复习或修改推送时间(13:30/18:30/23:00等)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["checkin", "progress", "today_pack", "review", "get_config", "set_config"]}, "mode": {"type": "string", "enum": ["full", "fallback", "custom"], "default": "full"}, "minutes": {"type": "integer", "description": "自定义学习分钟数"}, "note": {"type": "string"}, "review_time": {"type": "string", "description": "HH:MM 如 13:30"}, "news_time": {"type": "string", "description": "HH:MM 如 18:30"}, "remind_time": {"type": "string", "description": "HH:MM 如 23:00"}, "enabled": {"type": "boolean"}, "stage_override": {"type": "string", "description": "auto 或 1/2/3"}, "force_refresh": {"type": "boolean", "default": False}}, "required": ["action"]}}},
 ]
 
 # -------------------- SQLite 去重与短期多轮记忆 --------------------
@@ -154,6 +159,7 @@ def init_bot_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_history(user_id, id DESC);
             """
         )
+    english_coach.init_english_db()
 
 
 def _mark_msg_seen_if_new(msg_id: str) -> bool:
@@ -501,6 +507,37 @@ async def _tool_manage_expense(args: dict[str, Any]) -> dict[str, Any]:
     return {"status": "error", "detail": f"未知 action: {act}"}
 
 
+async def _tool_manage_english_study(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    act = (args.get("action") or "progress").strip()
+    if act == "checkin":
+        return english_coach.record_checkin(
+            uid,
+            mode=str(args.get("mode") or "full"),
+            minutes=args.get("minutes"),
+            note=str(args.get("note") or ""),
+        )
+    if act == "progress":
+        return english_coach.get_progress_report(uid)
+    if act == "today_pack":
+        return await english_coach.build_daily_news_pack(
+            call_blog_kb_fn=_call_blog_kb,
+            force_refresh=bool(args.get("force_refresh", False)),
+        )
+    if act == "review":
+        return await english_coach.build_ebbinghaus_review(_call_blog_kb)
+    if act == "get_config":
+        return {"status": "ok", "config": english_coach.get_config()}
+    if act == "set_config":
+        updates = {
+            k: args[k]
+            for k in ("review_time", "news_time", "remind_time", "enabled", "stage_override")
+            if k in args and args[k] is not None
+        }
+        return english_coach.set_config(updates)
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
     "get_server_and_pc_status": _tool_get_status,
     "get_health_summary": _tool_get_health,
@@ -534,6 +571,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "manage_memory": _tool_manage_memory,
     "manage_todo": _tool_manage_todo,
     "manage_expense": _tool_manage_expense,
+    "manage_english_study": _tool_manage_english_study,
 }
 
 # -------------------- 模式 A：零费用极速快捷指令（含自然短句直通） --------------------
@@ -767,6 +805,46 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
         month_s = hub_store.get_expense_summary(user_id, "month")
         return f"已记账（0 Token）：#{e['id']} [{e['category']}] ¥{e['amount']:.2f} {e['note']}\n本月累计：¥{month_s['total']:.2f}（{month_s['count']} 笔）"
 
+    if clean in {"英语打卡", "打卡 完整", "打卡完整", "英语完整打卡"}:
+        r = english_coach.record_checkin(user_id, mode="full")
+        up_tag = "（已由今日保底升级为完整版 🎉）" if r.get("upgraded") else ""
+        return (
+            f"✅ 英语完整版打卡成功（0 Token，{r['minutes']} 分钟）{up_tag}\n"
+            f"• 进度：Day {min(r['day_num'], 180)} / 180（{r['stage_name']}）\n"
+            f"• 连续不断链：{r['streak']} 天｜累计 {r['total_days']} 天（{r['total_hours']} 小时）"
+        )
+
+    if clean in {"英语保底", "打卡 保底", "打卡保底", "英语保底打卡"}:
+        r = english_coach.record_checkin(user_id, mode="fallback")
+        if r.get("already_checked") and r.get("mode") == "full":
+            return f"你今天已经完成 70 分钟完整版打卡啦（已保留完整记录）。当前连续不断链：{r['streak']} 天！"
+        return (
+            f"🛡️ 英语 15 分钟保底打卡成功（0 Token，不断链胜利！）\n"
+            f"• 进度：Day {min(r['day_num'], 180)} / 180（{r['stage_name']}）\n"
+            f"• 连续不断链：{r['streak']} 天｜累计 {r['total_days']} 天（{r['total_hours']} 小时）\n"
+            f"（如果待会儿精力恢复想补全，发「英语打卡」即可自动升级为 70 分钟）"
+        )
+
+    if clean in {"英语进度", "英语统计", "学习进度"}:
+        return english_coach.get_progress_report(user_id)["summary_text"]
+
+    if clean in {"今日英语", "今天英语"}:
+        pack = await english_coach.build_daily_news_pack(call_blog_kb_fn=_call_blog_kb)
+        return pack["text"]
+
+    if clean in {"英语复习", "复习英语"}:
+        rev = await english_coach.build_ebbinghaus_review(_call_blog_kb)
+        return rev["text"]
+
+    if clean in {"暂停英语", "停止英语提醒", "关闭英语"}:
+        english_coach.set_config({"enabled": False})
+        return "已暂停 180 天英语自动推送（0 Token）。随时发送「恢复英语」即可重新开启。"
+
+    if clean in {"恢复英语", "开启英语", "打开英语"}:
+        res = english_coach.set_config({"enabled": True})
+        c = res["config"]
+        return f"已恢复 180 天英语自动推送（0 Token）：{c['review_time']} 复习｜{c['news_time']} 语料｜{c['remind_time']} 保底提醒。"
+
     memo_text = extract_fast_memo_text(clean)
     if memo_text:
         res = await _tool_create_memo({"content": memo_text, "visibility": "public"})
@@ -805,6 +883,8 @@ def _tool_progress_label(fn_name: str) -> str:
         return "🖥️ 正在检测阿里云与电脑状态…"
     if fn_name in {"manage_schedule", "manage_memory", "manage_todo", "manage_expense"}:
         return "📝 正在处理个人事务记录…"
+    if fn_name == "manage_english_study":
+        return "🎓 正在处理英语学习计划…"
     return "⚙️ 正在调用工具处理…"
 
 
@@ -1422,11 +1502,13 @@ async def _execute_due_job(job: dict[str, Any]) -> None:
 
 async def scheduler_loop(stop_event: asyncio.Event) -> None:
     hub_store.init_hub_db()
+    english_coach.init_english_db()
     while not stop_event.is_set():
         try:
             due = await asyncio.to_thread(hub_store.claim_due_jobs)
             for job in due:
                 asyncio.create_task(_execute_due_job(job))
+            await english_coach.tick_english_schedules(send_wechat_notification, _call_blog_kb)
         except Exception:
             logger.exception("scheduler_loop tick failed")
         try:

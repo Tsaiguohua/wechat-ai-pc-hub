@@ -21,6 +21,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
+import english_coach
 import hub_store
 from wechat_notifier import send_wechat_file, send_wechat_notification
 from wecom_bot import (
@@ -40,6 +41,7 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://pc.example.com").rstrip(
 async def _lifespan(_app: FastAPI):
     init_bot_db()
     hub_store.init_hub_db()
+    english_coach.init_english_db()
     stop_event = asyncio.Event()
     sched_task = asyncio.create_task(scheduler_loop(stop_event))
     guard_task = asyncio.create_task(health_guardian_loop(stop_event))
