@@ -24,6 +24,7 @@ import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from fastapi import HTTPException
 
+import file_parser
 import hub_store
 from web_tools import fetch_webpage, web_search
 from wechat_notifier import download_wecom_media, send_wechat_file, send_wechat_notification
@@ -41,19 +42,21 @@ def _get_active_user() -> str:
 
 HELP_TEXT = """【0费用秒回（不花余额）】
 - 状态 / 睡眠 / 健康 / 日志
+- 截屏 / 锁屏（一键看电脑桌面原图或立即锁屏）
+- 存到电脑（把刚发给助理的微信文件存入 D:\\Inbox）
 - 帮助 / 重置对话（清空多轮上下文，保留长期记忆）
 - 帮我随手记一下 内容（直接上站且与Muse互通）
-- 10分钟后提醒我喝水（倒计时提醒，0 Token）
-- 任务 / 取消任务 JOB-XXX（查看或管理定时任务）
+- 10分钟后提醒我喝水 / 任务 / 取消任务 JOB-XXX
 - 记住 我习惯用vscode / 记忆 / 忘记 #1
 - 待办 / 添加待办 交水电费 / 完成待办 1
 - 花了 35 咖啡 / 记账 28 午饭 / 本月账单 / 今日账单
 
-【自然语言直聊（DeepSeek V4.1-Flash + 29 工具）】
+【自然语言直聊（DeepSeek V4.1-Flash + 32 工具）】
 - "每天早上9点半自动发我昨晚睡眠总结"
 - "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
+- "截个屏看看我电脑当前弹窗报什么错"
 - "深度 帮我分析下这段代码漏洞"（单次切 V4-Pro 深度思考）
-- 发送图片/截图：自动调用原生视觉识图（本地 OCR 兜底）
+- 直接发图片或转发 PDF/Word/TXT：自动识图/解析重点并可存回电脑
 （改 C盘/读密钥/高危命令会自动拦截索要 6位动态码）"""
 
 # 静态不变的系统提示词（确保命中 DeepSeek 前缀缓存，切勿拼入动态时间或用户记忆）
@@ -64,7 +67,7 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
 2. get_server_and_pc_status / get_health_summary：查阿里云/电脑状态及三星健康睡眠步数。
 3. create_memo / list_memos / archive_memos / list_blog_articles / publish_blog_article：随手记与博客发布（与 /memos/ 及 Muse 互通；未说直接发布时 article 默认 draft；口语说记一下时整理并加 #标签 调 create_memo）。
 4. search_knowledge_base / read_kb_page：查 5 套专业知识库和文章。
-5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件直接发到微信。
+5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件发回微信；pc_screenshot_to_wechat 实时桌面截屏并可看图解错；pc_lock_screen 一键锁屏；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
 6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
 7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
 
@@ -101,6 +104,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "pc_audit_recent", "description": "查电脑最近操作与测试日志", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15}}, "required": []}}},
     {"type": "function", "function": {"name": "pc_confirm_approval", "description": "用6位TOTP动态码放行L2审批单", "parameters": {"type": "object", "properties": {"request_id": {"type": "string"}, "totp_code": {"type": "string"}}, "required": ["request_id", "totp_code"]}}},
     {"type": "function", "function": {"name": "pc_send_file_to_wechat", "description": "提取电脑<=20MB文件并直接发到微信", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_screenshot_to_wechat", "description": "截取电脑桌面画面发到微信(可附带视觉看图分析)", "parameters": {"type": "object", "properties": {"all_screens": {"type": "boolean", "default": False}, "analyze": {"type": "boolean", "default": False}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_lock_screen", "description": "立即锁定Windows电脑屏幕", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_save_recent_wechat_file", "description": "把用户最近发给微信的文件保存到电脑D:\\Inbox", "parameters": {"type": "object", "properties": {"target_dir": {"type": "string", "default": "D:\\Inbox"}, "custom_filename": {"type": "string", "default": ""}}, "required": []}}},
     {"type": "function", "function": {"name": "manage_schedule", "description": "创建/查看/停用/删除定时提醒与定时任务", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete", "pause", "resume"]}, "title": {"type": "string"}, "schedule_type": {"type": "string", "enum": ["once", "daily", "weekly"]}, "action_type": {"type": "string", "enum": ["reminder", "fast_cmd", "ai_prompt"], "default": "reminder"}, "payload": {"type": "string", "description": "reminder写提醒正文; fast_cmd写状态/睡眠/日志; ai_prompt写提示词"}, "delay_minutes": {"type": "number"}, "run_at": {"type": "string", "description": "YYYY-MM-DD HH:MM 或 HH:MM"}, "time_of_day": {"type": "string", "description": "HH:MM"}, "weekdays": {"type": "string", "description": "1-7逗号分隔"}, "job_id": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_memory", "description": "保存/查看/删除用户长期个人记忆", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete"]}, "content": {"type": "string"}, "category": {"type": "string", "default": "general"}, "mem_id": {"type": "integer"}, "keyword": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_todo", "description": "管理待办事项(添加/列出/完成/删除)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "done", "delete"]}, "content": {"type": "string"}, "due_hint": {"type": "string"}, "todo_id": {"type": "integer"}, "keyword": {"type": "string"}, "include_done": {"type": "boolean", "default": False}}, "required": ["action"]}}},
@@ -379,6 +385,46 @@ async def _tool_pc_send_file_to_wechat(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+async def _tool_pc_screenshot_to_wechat(args: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/pc/screenshot_to_wechat",
+        payload={
+            "all_screens": bool(args.get("all_screens", False)),
+            "analyze": bool(args.get("analyze", False)),
+            "to_user": _get_active_user(),
+        },
+    )
+
+
+async def _tool_pc_lock_screen(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("POST", "/api/v1/pc/lock")
+
+
+async def _tool_pc_save_recent_wechat_file(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    cached = await asyncio.to_thread(file_parser.load_latest_inbox_file, uid)
+    if not cached:
+        # 兜底尝试默认管理员身份收件箱
+        fallback_uid = os.getenv("WECOM_TO_USER", "").strip()
+        if fallback_uid and fallback_uid != uid:
+            cached = await asyncio.to_thread(file_parser.load_latest_inbox_file, fallback_uid)
+    if not cached:
+        return {"status": "error", "detail": "最近 24 小时内未收到微信转发的文件，请先发一个文件到对话中。"}
+
+    raw_bytes = cached["raw_bytes"]
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        return {"status": "error", "detail": "文件大小超过 25 MB 上限"}
+    fname = (args.get("custom_filename") or "").strip() or cached["filename"]
+    target_dir = (args.get("target_dir") or r"D:\Inbox").strip() or r"D:\Inbox"
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/files/upload_inbox",
+        payload={"filename": fname, "content_base64": b64, "target_dir": target_dir},
+    )
+
+
 async def _tool_manage_schedule(args: dict[str, Any]) -> dict[str, Any]:
     uid = _get_active_user()
     act = args.get("action", "list")
@@ -476,6 +522,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "pc_audit_recent": lambda a: _call_pc_local_gateway("GET", "/api/v1/audit/recent", params={"limit": int(a.get("limit", 15))}),
     "pc_confirm_approval": _tool_pc_confirm_approval,
     "pc_send_file_to_wechat": _tool_pc_send_file_to_wechat,
+    "pc_screenshot_to_wechat": _tool_pc_screenshot_to_wechat,
+    "pc_lock_screen": _tool_pc_lock_screen,
+    "pc_save_recent_wechat_file": _tool_pc_save_recent_wechat_file,
     "manage_schedule": _tool_manage_schedule,
     "manage_memory": _tool_manage_memory,
     "manage_todo": _tool_manage_todo,
@@ -488,6 +537,9 @@ _FAST_STATUS_PHRASES = {"状态", "电脑状态", "查状态", "服务器状态"
 _FAST_HEALTH_PHRASES = {"睡眠", "昨晚睡眠", "查睡眠", "健康", "今天步数", "查健康", "健康数据"}
 _FAST_LOG_PHRASES = {"日志", "看日志", "操作日志", "最近日志"}
 _FAST_JOBS_PHRASES = {"任务", "定时任务", "查看任务", "提醒列表"}
+_FAST_SCREENSHOT_PHRASES = {"截屏", "截图", "电脑截屏", "电脑截图", "看屏幕", "看电脑屏幕"}
+_FAST_LOCK_PHRASES = {"锁屏", "锁定电脑", "一键锁屏", "电脑锁屏"}
+_FAST_SAVE_INBOX_PHRASES = {"存到电脑", "保存到电脑", "存电脑", "存进电脑"}
 _FAST_MEMORY_PHRASES = {"记忆", "我的记忆", "查看记忆", "长期记忆"}
 _FAST_TODO_PHRASES = {"待办", "我的待办", "查看待办", "待办清单"}
 _FAST_EXPENSE_PERIODS = {
@@ -594,6 +646,30 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
             return f"暂无电脑端审计记录或电脑不在线（{audit.get('detail', '无')}）。"
         lines = [f"- [{x['created_at'][11:19]}][{x['level']}/{x['status']}] {x['summary']}" for x in items]
         return "最近 5 条电脑操作日志：\n" + "\n".join(lines)
+
+    if clean in _FAST_SCREENSHOT_PHRASES:
+        res = await _tool_pc_screenshot_to_wechat({"all_screens": False, "analyze": False})
+        if res.get("sent"):
+            return f"已截取电脑桌面（{res.get('dimensions', '')}）并发送原图到你的微信（0 Token）！"
+        return f"截屏失败或电脑不在线：{res.get('detail') or res.get('reason') or res}"
+
+    if clean in _FAST_LOCK_PHRASES:
+        res = await _tool_pc_lock_screen({})
+        if res.get("locked"):
+            return "已远程锁定 Windows 电脑屏幕（0 Token）🔒。"
+        return f"锁屏失败或电脑不在线：{res.get('detail') or res}"
+
+    if clean in _FAST_SAVE_INBOX_PHRASES:
+        ctx_tok = _CURRENT_USER_ID.set(user_id)
+        try:
+            res = await _tool_pc_save_recent_wechat_file({"target_dir": r"D:\Inbox"})
+        finally:
+            _CURRENT_USER_ID.reset(ctx_tok)
+        if res.get("status") == "ok":
+            return f"已存入电脑 D 盘收件箱（0 Token）：\n{res.get('saved_path')}（{res.get('size_bytes')} bytes）"
+        if res.get("status") == "approval_required":
+            return f"目标目录需审批：{res.get('request_id')} {res.get('reason')}"
+        return f"存入电脑失败：{res.get('detail') or res}"
 
     if clean in _FAST_JOBS_PHRASES:
         jobs = hub_store.list_scheduled_jobs(user_id, include_disabled=True)
@@ -811,23 +887,25 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
     return f"[Pro深度模式]\n{final_reply}" if use_pro else final_reply
 
 
+async def process_incoming_text(user_id: str, text: str) -> str:
+    """统一文本处理引擎：支持企微回调与个人微信 ClawBot iLink 通道复用。"""
+    clean = (text or "").strip()
+    m_pro = _PRO_MODE_RE.match(clean)
+    if m_pro:
+        pro_query = m_pro.group(1).strip()
+        return await _run_deepseek_agent(user_id, pro_query, use_pro=True)
+
+    fast_reply = await _try_fast_command(user_id, text)
+    if fast_reply is not None:
+        return fast_reply
+
+    return await _run_deepseek_agent(user_id, text)
+
+
 async def _process_user_message(user_id: str, text: str) -> None:
     try:
-        clean = text.strip()
-        m_pro = _PRO_MODE_RE.match(clean)
-        if m_pro:
-            pro_query = m_pro.group(1).strip()
-            ai_reply = await _run_deepseek_agent(user_id, pro_query, use_pro=True)
-            await asyncio.to_thread(send_wechat_notification, "", ai_reply, user_id)
-            return
-
-        fast_reply = await _try_fast_command(user_id, text)
-        if fast_reply is not None:
-            await asyncio.to_thread(send_wechat_notification, "", fast_reply, user_id)
-            return
-
-        ai_reply = await _run_deepseek_agent(user_id, text)
-        await asyncio.to_thread(send_wechat_notification, "", ai_reply, user_id)
+        reply = await process_incoming_text(user_id, text)
+        await asyncio.to_thread(send_wechat_notification, "", reply, user_id)
     except Exception as exc:
         logger.exception("Error processing WeCom message from %s", user_id)
         try:
@@ -1076,6 +1154,35 @@ async def health_guardian_loop(stop_event: asyncio.Event) -> None:
             pass
 
 
+async def _process_file_message(user_id: str, media_id: str, hinted_name: str = "") -> None:
+    try:
+        file_bytes, dl_name, ctype = await asyncio.to_thread(download_wecom_media, media_id)
+        filename = (hinted_name or "").strip() or (dl_name if dl_name != "media.bin" else "wechat_file.bin")
+        await asyncio.to_thread(file_parser.save_latest_inbox_file, user_id, filename, file_bytes, ctype)
+
+        extracted, kind = await asyncio.to_thread(file_parser.extract_file_text, file_bytes, filename)
+        size_kb = round(len(file_bytes) / 1024, 1)
+        if not extracted or kind == "binary":
+            await asyncio.to_thread(
+                send_wechat_notification,
+                "",
+                f"已收到文件：{filename}（{size_kb} KB）。\n暂不支持直接解析该二进制格式正文；回复「存到电脑」可直接保存到电脑 D:\\Inbox\\{filename}（0 Token）。",
+                user_id,
+            )
+            return
+
+        prompt = (
+            f"用户转发了一个微信文件：{filename}（类型：{kind}，{size_kb} KB），已暂存在网关 24h 收件箱。\n"
+            f"以下是提取到的文件内容：\n{extracted[:6000]}\n\n"
+            f"请用精简中文帮用户提炼核心重点或结论，并在末尾简短提示回复「存到电脑」可将该原文件存入电脑 D:\\Inbox。"
+        )
+        ai_reply = await _run_deepseek_agent(user_id, prompt)
+        await asyncio.to_thread(send_wechat_notification, "", f"【已解析 {filename}】\n{ai_reply}", user_id)
+    except Exception as exc:
+        logger.exception("File processing failed")
+        await asyncio.to_thread(send_wechat_notification, "文件解析异常", str(exc)[:300], user_id)
+
+
 def handle_wecom_post(msg_signature: str, timestamp: str, nonce: str, raw_xml: str) -> str:
     """校验解密后立刻在后台异步处理，保证 20ms 内应答腾讯。"""
     fields = decrypt_wecom_xml(msg_signature, timestamp, nonce, raw_xml)
@@ -1099,6 +1206,12 @@ def handle_wecom_post(msg_signature: str, timestamp: str, nonce: str, raw_xml: s
         media_id = fields.get("MediaId", "").strip()
         if media_id and from_user:
             asyncio.create_task(_process_image_message(from_user, media_id))
+        return "success"
+    elif msg_type == "file":
+        media_id = fields.get("MediaId", "").strip()
+        hinted_name = (fields.get("Title") or fields.get("FileName") or "").strip()
+        if media_id and from_user:
+            asyncio.create_task(_process_file_message(from_user, media_id, hinted_name))
         return "success"
     elif msg_type == "event":
         return "success"

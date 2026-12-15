@@ -210,3 +210,54 @@ def test_files_download_raw_l1_l2_and_missing(test_env):
     r_l2 = client.post("/api/v1/files/download_raw", headers=h, json={"path": str(secret_file)})
     assert r_l2.status_code == 202
     assert r_l2.json()["status"] == "approval_required"
+
+
+def test_pc_screenshot_lock_and_upload_inbox(test_env, monkeypatch):
+    import base64
+    from PIL import Image
+    import app as agent_app
+
+    client = test_env["client"]
+    h = test_env["headers"]
+
+    # 1. Mock screenshot grab (avoid real display dependency & resize check)
+    monkeypatch.setattr(agent_app.ImageGrab, "grab", lambda all_screens=False: Image.new("RGB", (640, 360), "navy"))
+    r_shot = client.post("/api/v1/pc/screenshot", headers=h, json={})
+    assert r_shot.status_code == 200
+    assert r_shot.content[:3] == b"\xff\xd8\xff"
+    assert r_shot.headers["X-Image-Dimensions"] == "640x360"
+
+    # 2. Mock LockWorkStation so host stays unlocked
+    called = []
+    monkeypatch.setattr(agent_app, "_lock_workstation_os", lambda: called.append(True) or True)
+    r_lock = client.post("/api/v1/pc/lock", headers=h)
+    assert r_lock.status_code == 200
+    assert r_lock.json()["locked"] is True and len(called) == 1
+
+    # 3. Inbox upload: L1 on D: + non-overwrite suffix + L2 block on C:
+    inbox_dir = test_env["work_dir"] / "Inbox"
+    b64_txt = base64.b64encode(b"hello-from-wechat").decode("ascii")
+    r_up1 = client.post(
+        "/api/v1/files/upload_inbox",
+        headers=h,
+        json={"filename": "../../notes.txt", "content_base64": b64_txt, "target_dir": str(inbox_dir)},
+    )
+    assert r_up1.status_code == 200
+    p1 = Path(r_up1.json()["saved_path"])
+    assert p1.name == "notes.txt" and p1.read_bytes() == b"hello-from-wechat"
+
+    r_up2 = client.post(
+        "/api/v1/files/upload_inbox",
+        headers=h,
+        json={"filename": "notes.txt", "content_base64": b64_txt, "target_dir": str(inbox_dir)},
+    )
+    assert r_up2.status_code == 200
+    assert Path(r_up2.json()["saved_path"]) != p1
+
+    r_up_c = client.post(
+        "/api/v1/files/upload_inbox",
+        headers=h,
+        json={"filename": "hack.txt", "content_base64": b64_txt, "target_dir": r"C:\Temp"},
+    )
+    assert r_up_c.status_code == 202
+    assert r_up_c.json()["status"] == "approval_required"

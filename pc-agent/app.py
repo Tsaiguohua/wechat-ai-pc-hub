@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import fnmatch
 import hmac
+import io
 import os
 import shutil
 import subprocess
@@ -20,7 +22,8 @@ import psutil
 import pyotp
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from PIL import Image, ImageGrab
 from pydantic import BaseModel, Field
 
 from policy import PolicyDecision, evaluate_command, evaluate_path_operation, normalize_path
@@ -112,6 +115,18 @@ class ReadRequest(BaseModel):
 
 class DownloadRawRequest(BaseModel):
     path: str = Field(..., description="要回传的原始文件绝对路径（限制 <= 20 MB）")
+
+
+class ScreenshotRequest(BaseModel):
+    all_screens: bool = Field(default=False, description="是否捕获全部多屏画面（默认仅主屏）")
+    max_width: int = Field(default=1920, ge=480, le=3840)
+    quality: int = Field(default=82, ge=30, le=95)
+
+
+class UploadInboxRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=200)
+    content_base64: str = Field(..., min_length=1)
+    target_dir: str = Field(default=r"D:\Inbox", description="电脑端收件箱目录绝对路径（默认 D:\\Inbox）")
 
 
 class WriteRequest(BaseModel):
@@ -526,11 +541,43 @@ def _exec_download_raw(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _safe_inbox_filename(raw_name: str) -> str:
+    cleaned = Path((raw_name or "upload.bin").replace("\\", "/")).name.strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return "upload.bin"
+    return cleaned
+
+
+def _exec_upload_inbox(params: dict[str, Any]) -> dict[str, Any]:
+    raw_bytes = base64.b64decode(params["content_base64"], validate=True)
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="上传文件超过 25 MB 单文件上限")
+    target_dir = normalize_path(params.get("target_dir") or r"D:\Inbox")
+    safe_name = _safe_inbox_filename(params["filename"])
+    dst = target_dir / safe_name
+    if dst.exists():
+        ts = datetime.now().strftime("%H%M%S")
+        dst = target_dir / f"{dst.stem}_{ts}{dst.suffix}"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(raw_bytes)
+    return {
+        "status": "ok",
+        "saved_path": str(dst),
+        "filename": dst.name,
+        "size_bytes": len(raw_bytes),
+    }
+
+
+def _lock_workstation_os() -> bool:
+    return bool(ctypes.windll.user32.LockWorkStation())
+
+
 ACTION_DISPATCHERS = {
     "files.list": _exec_list,
     "files.search": _exec_search,
     "files.read": _exec_read,
     "files.download_raw": _exec_download_raw,
+    "files.upload_inbox": _exec_upload_inbox,
     "files.write": _exec_write,
     "files.patch": _exec_patch,
     "files.mkdir": _exec_mkdir,
@@ -618,6 +665,46 @@ def pc_status() -> dict[str, Any]:
         "gpu": gpu_info,
         "top_memory_processes": top_procs,
     }
+
+
+@app.post("/api/v1/pc/screenshot", dependencies=[Depends(verify_agent_secret)])
+def pc_screenshot(req: ScreenshotRequest, request: Request):
+    client_ip = request.client.host if request.client else ""
+    img = ImageGrab.grab(all_screens=req.all_screens)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if img.width > req.max_width:
+        new_h = max(1, int(img.height * (req.max_width / img.width)))
+        img = img.resize((req.max_width, new_h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=req.quality, optimize=True)
+    raw = buf.getvalue()
+    fname = f"pc_screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+    log_audit("pc.screenshot", "L1", "executed", [fname], f"截取电脑桌面 {img.width}x{img.height} ({len(raw)} bytes)", client_ip)
+    return Response(
+        content=raw,
+        media_type="image/jpeg",
+        headers={
+            "X-Original-Filename": fname,
+            "X-Image-Dimensions": f"{img.width}x{img.height}",
+        },
+    )
+
+
+@app.post("/api/v1/pc/lock", dependencies=[Depends(verify_agent_secret)])
+def pc_lock(request: Request):
+    client_ip = request.client.host if request.client else ""
+    ok = _lock_workstation_os()
+    log_audit("pc.lock", "L1", "executed" if ok else "failed", ["WorkStation"], f"远程锁定 Windows 屏幕 (ok={ok})", client_ip)
+    return {"status": "ok" if ok else "error", "locked": ok}
+
+
+@app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_agent_secret)])
+def files_upload_inbox(req: UploadInboxRequest, request: Request):
+    safe_name = _safe_inbox_filename(req.filename)
+    dst_preview = str(normalize_path(req.target_dir) / safe_name)
+    decision = evaluate_path_operation("write", [dst_preview])
+    return _run_with_policy(request, "files.upload_inbox", decision, req.model_dump(), f"存入微信接收文件 {dst_preview}")
 
 
 @app.post("/api/v1/files/list", dependencies=[Depends(verify_agent_secret)])

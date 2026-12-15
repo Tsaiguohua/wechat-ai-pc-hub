@@ -22,8 +22,16 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 import hub_store
+import ilink_channel
 from wechat_notifier import send_wechat_file, send_wechat_notification
-from wecom_bot import handle_wecom_post, health_guardian_loop, init_bot_db, scheduler_loop
+from wecom_bot import (
+    _call_vision_api_optional,
+    handle_wecom_post,
+    health_guardian_loop,
+    init_bot_db,
+    process_incoming_text,
+    scheduler_loop,
+)
 
 load_dotenv(os.getenv("GATEWAY_ENV_FILE", "/etc/muse-pc-gateway/.env"))
 
@@ -37,11 +45,12 @@ async def _lifespan(_app: FastAPI):
     stop_event = asyncio.Event()
     sched_task = asyncio.create_task(scheduler_loop(stop_event))
     guard_task = asyncio.create_task(health_guardian_loop(stop_event))
+    ilink_task = asyncio.create_task(ilink_channel.ilink_poll_loop(stop_event, process_incoming_text))
     try:
         yield
     finally:
         stop_event.set()
-        for t in (sched_task, guard_task):
+        for t in (sched_task, guard_task, ilink_task):
             t.cancel()
             try:
                 await t
@@ -209,6 +218,18 @@ class ConfirmApprovalRequest(BaseModel):
 class SendFileToWechatRequest(BaseModel):
     path: str = Field(..., description="Windows 电脑上的文件绝对路径（<= 20 MB）")
     to_user: Optional[str] = Field(default=None, description="可选：企业微信接收账号，默认 WECOM_TO_USER")
+
+
+class ScreenshotToWechatRequest(BaseModel):
+    all_screens: bool = Field(default=False, description="是否抓取全部多屏画面")
+    analyze: bool = Field(default=False, description="是否顺带用 DeepSeek-V4.1-Flash 识图总结截屏内容")
+    to_user: Optional[str] = Field(default=None)
+
+
+class UploadInboxRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=200)
+    content_base64: str = Field(..., min_length=1)
+    target_dir: str = Field(default=r"D:\Inbox")
 
 
 # -------------------- 网关与服务器路由 --------------------
@@ -405,6 +426,61 @@ async def files_send_to_wechat(req: SendFileToWechatRequest):
     filename = urllib.parse.unquote(raw_name) if raw_name else (Path(req.path).name or "pc_file.bin")
     res = await asyncio.to_thread(send_wechat_file, resp.content, filename, req.to_user)
     return {"status": "ok" if res.get("sent") else "not_sent", "path": req.path, **res}
+
+
+@app.post("/api/v1/pc/screenshot_to_wechat", dependencies=[Depends(verify_gateway_key)], summary="实时截取 Windows 电脑桌面并推送原图到个人微信")
+async def pc_screenshot_to_wechat(req: ScreenshotToWechatRequest):
+    url = _pc_agent_url("/api/v1/pc/screenshot")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=6.0)) as client:
+            resp = await client.post(url, headers=_pc_agent_headers(), json={"all_screens": req.all_screens})
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Windows 电脑当前不在线或 Tailscale 不可达: {exc}")
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+
+    fname = resp.headers.get("x-original-filename") or "pc_screenshot.jpg"
+    dims = resp.headers.get("x-image-dimensions") or ""
+    send_res = await asyncio.to_thread(send_wechat_file, resp.content, fname, req.to_user)
+
+    vision_summary = ""
+    if req.analyze:
+        try:
+            vision_summary = await _call_vision_api_optional(resp.content, "image/jpeg")
+        except Exception:
+            vision_summary = ""
+
+    return {
+        "status": "ok" if send_res.get("sent") else "not_sent",
+        "dimensions": dims,
+        "vision_summary": vision_summary,
+        **send_res,
+    }
+
+
+@app.post("/api/v1/pc/lock", dependencies=[Depends(verify_gateway_key)], summary="一键远程锁定 Windows 电脑屏幕")
+async def pc_lock():
+    return await _forward_to_pc("POST", "/api/v1/pc/lock", timeout=10.0)
+
+
+@app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_gateway_key)], summary="将微信接收或外部文件安全存入 Windows D:\\Inbox")
+async def files_upload_inbox(req: UploadInboxRequest):
+    return await _forward_to_pc("POST", "/api/v1/files/upload_inbox", payload=req.model_dump(), timeout=90.0)
+
+
+@app.get("/api/v1/ilink/status", dependencies=[Depends(verify_gateway_key)], summary="查看个人微信 ClawBot (iLink 通道) 绑定与长轮询状态")
+def ilink_status():
+    return ilink_channel.get_status()
+
+
+@app.post("/api/v1/ilink/login/start", dependencies=[Depends(verify_gateway_key)], summary="发起个人微信 ClawBot 扫码登录绑定（后台自动轮询 180 秒保存凭证）")
+async def ilink_login_start():
+    data = await ilink_channel.start_qr_login()
+    qr = data.get("qrcode", "")
+    if qr:
+        asyncio.create_task(ilink_channel.wait_and_bind_qr(qr, timeout_sec=180))
+    return {"status": "waiting_scan", **data}
 
 
 @app.post("/api/v1/commands/run", dependencies=[Depends(verify_gateway_key)], summary="在电脑执行脚本/测试命令并自动记日志（D盘常规免验；高危/C盘写需TOTP）")

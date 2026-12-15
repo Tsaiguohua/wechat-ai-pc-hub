@@ -23,7 +23,8 @@
 
 ### 1. 日常 0-Token 秒回通道（不花一分钱 API 费）
 直接发口语或短指令，本地正则直通执行，**`<200ms` 秒回，0 Token 消耗**：
-- **设备状态**：`状态`、`电脑开着吗`、`日志`
+- **设备状态与快控**：`状态`、`电脑开着吗`、`日志`、`截屏`（实时回传电脑桌面原图）、`锁屏`（一键锁定 Windows 屏幕）
+- **文件互传入盘**：转发 PDF / Word / TXT 文件给助理自动提取重点，发 `存到电脑` 落盘到 `D:\Inbox\`
 - **倒计时提醒**：`10分钟后提醒我喝水`、`2小时后叫我开会`（自动生成一次性调度任务到点推送）
 - **定时任务管理**：`任务`、`取消任务 JOB-XXX`
 - **长期记忆本**：`记住 我常用 D:\Work`、`记忆`、`忘记 #1`
@@ -31,14 +32,15 @@
 - **极简记账**：`花了 35 咖啡`、`记账 28 午饭`、`今日账单`、`本周账单`、`本月账单`（内置关键词自动分类餐饮/交通/数码/学习/日用/娱乐）
 - **随手记**：`帮我随手记一下 今天修了某某Bug`（同步写个人知识库/Memos API）
 
-### 2. DeepSeek-V4.1-Flash（29 工具 + 92.8% 缓存）+ 按需 V4-Pro 双档
-- 聊天对话、复杂指令、联网搜索（Tavily + Bing fallback，带防 SSRF 拦截）、读写整理电脑文件、排版生成博客草稿等默认走 **`deepseek-chat`（官方路由至 DeepSeek-V4.1-Flash 非思考档）** 调度 29 个压缩工具，兼顾响应速度与极低费用。
+### 2. DeepSeek-V4.1-Flash（32 工具 + 92.8% 缓存）+ 按需 V4-Pro + ClawBot 双通道
+- 聊天对话、复杂指令、联网搜索（Tavily + Bing fallback，带防 SSRF 拦截）、读写整理电脑文件、实时桌面截屏与一键锁屏等默认走 **`deepseek-chat`（官方路由至 DeepSeek-V4.1-Flash 非思考档）** 调度 32 个压缩工具，兼顾响应速度与极低费用。
 - 遇到高难逻辑、代码疑难排查或长文章精修时，只要消息以 **`深度 ...`** 或 **`pro ...`** 开头，网关自动把**该轮对话**切到 **`deepseek-v4-pro`** 深度思考模型，答完自动切回 Flash。
+- **双通道并行**：除稳定的企微自建应用外，网关已内置兼容个人微信官方 **ClawBot（iLink 智联协议 `ilinkai.weixin.qq.com`）** 长轮询通道，调用 `/api/v1/ilink/login/start` 扫码后即可同时获得“对方正在输入…”状态提示与更清爽的微信气泡排版。
 - **静态 System Prompt + 尾部注入长期记忆与时间**，实测第 2 轮对话**前缀缓存命中率约 92.8%**（缓存命中输入低至 `0.02~0.04 元/百万 Token`）。
 
 ### 3. 五大高阶助理能力
 1. **自然语言定时任务引擎**：支持 `once`（倒计时/定点）、`daily`（如"每天早上9点半自动发我睡眠/天气总结"）、`weekly`（工作日定时提醒），支持 0-Token 提醒/巡检 与 AI 复杂汇总三种动作类型。
-2. **电脑文件直传微信**：微信说一句 *"把电脑 D:\workfiles\report.pdf 发我"*，网关通过 Tailscale 从电脑安全拉取 `<= 20 MB` 文件，走企业微信临时素材接口直接把原文件/原图推到你的微信聊天框。
+2. **双向文件互传 + 实时看屏锁屏**：说 *"把电脑 D:\workfiles\report.pdf 发我"* 可将 `<=20 MB` 原图/附件直传微信；在微信转发 PDF / Word / TXT 给助理会自动提炼重点并支持回复 `存到电脑` 落盘 `D:\Inbox\`；发 `截屏` / `锁屏` 一键看桌面或锁定 Windows。
 3. **长期个人记忆本**：SQLite 持久化保存偏好、常用目录、个人习惯（上限 30 条紧凑摘要），跨天清除了短时聊天窗口后依然记得你的习惯。
 4. **微信发图原生视觉识图 + 本地 OCR 兜底**：默认直接复用 `DEEPSEEK_API_KEY`（`DeepSeek-V4.1-Flash` 原生支持多模态 Vision），无需额外购买视觉大模型即可直接看懂截图、发票或纯照片内容；同时云端安装了 0 常驻内存的 `tesseract-ocr`（中英双语 `chi_sim+eng`）作为自动离线兜底，亦预留自定义 `VISION_API_*` 与 `ASR_API_*`。
 5. **7×24 小时后台主动巡检守护**：每 30 分钟后台静默检测各守护进程存活状态、服务器磁盘剩余空间（>=88% 告警）与可用内存（<120MB 告警），同类型异常自带 6 小时冷却节流，不刷屏只保平安。
@@ -55,17 +57,19 @@
 ```text
 wechat-ai-pc-hub/
 ├── pc-agent/                        # 运行在 Windows 电脑端的本地执行代理 (:8765)
-│   ├── app.py                       # FastAPI 路由 + 文件原始流下载 + TOTP 审批验证
+│   ├── app.py                       # FastAPI 路由 + 截屏/锁屏/收件箱/下载与 TOTP 审批
 │   ├── policy.py                    # 三层权限引擎 (L1 / L2 / L3)
 │   ├── storage.py                   # SQLite 审计日志 + 自动快照备份 + 软删除回收站
 │   ├── run_server.py                # 兼容 pythonw.exe 的后台静默守护入口
 │   ├── install-windows.ps1          # Windows 一键部署（venv + 密钥 + TOTP 二维码 + 开机自启）
 │   ├── .env.example
 │   ├── requirements.txt
-│   └── tests/test_policy_and_api.py # 完整策略与回滚单测 (7 passed)
+│   └── tests/test_policy_and_api.py # 完整策略、截屏、锁屏与回滚单测 (8 passed)
 ├── gateway/                         # 运行在阿里云 Ubuntu 服务器的公网网关 (:8003)
-│   ├── app.py                       # FastAPI 网关入口 + 企微回调验证 + 电脑文件直传接口
-│   ├── wecom_bot.py                 # 0-Token 指令引擎 + DeepSeek 29 工具 + OCR/ASR + 守护协程
+│   ├── app.py                       # FastAPI 网关入口 + 企微回调 + 截屏/文件双向转发 + ClawBot 登录接口
+│   ├── wecom_bot.py                 # 0-Token 指令引擎 + DeepSeek 32 工具 + OCR/视觉 + 守护协程
+│   ├── file_parser.py               # PDF / Word(.docx) / TXT 正文解析与 24h 收件箱缓存
+│   ├── ilink_channel.py             # 个人微信官方 ClawBot (iLink) 长轮询、正在输入与排版适配器
 │   ├── hub_store.py                 # 定时任务 / 长期记忆 / 待办 / 记账 / 告警节流 SQLite 存储
 │   ├── web_tools.py                 # 联网搜索 (Tavily / Bing) + 防 SSRF 网页正文提取
 │   ├── wechat_notifier.py           # 企业微信 UTF-8 智能分段推送 + 图片/文件素材上传下载
