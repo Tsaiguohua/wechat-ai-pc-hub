@@ -1,0 +1,7 @@
+# 阿里云网关 Python 依赖（Ubuntu 22.04/24.04 建议 apt 安装 python3-cryptography 后加 --system-site-packages 创建 venv）
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+httpx>=0.27.0
+cryptography>=42.0.0
+python-dotenv>=1.0.1
+pydantic>=2.8.0

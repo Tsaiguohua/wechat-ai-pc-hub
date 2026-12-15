@@ -1,0 +1,131 @@
+# WeChat AI & PC Hub（个人微信直连自家电脑与云端全能助理）
+
+**不用翻墙、打开个人微信就能直接对话的私有 AI 助手：远程控制家里 Windows 电脑、云端定时巡检、电脑文件一键传回微信、长期个人记忆、图片本地 OCR 识字，外加 0-Token 极速待办/记账/倒计时与 DeepSeek 92% 前缀缓存省钱架构。**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB.svg)](https://www.python.org/)
+[![Platform: Windows + Ubuntu](https://img.shields.io/badge/Platform-Windows%20%2B%20Ubuntu-2ea44f.svg)](#)
+
+---
+
+## 核心解决什么痛点？
+
+很多同学用国外 AI 客户端或开源 Agent 时常遇到三大痛点：
+1. **移动端依赖外网环境**：出门在外必须挂代理，切来切去很麻烦；
+2. **微信生态割裂**：找电脑上的一个 PDF / 截图，还是得走远程桌面或传输助手；
+3. **Token 费用焦虑**：每次问服务器状态、记个待办、设个提醒都要烧 LLM 上下文，全套 Tool Schema 动辄一分钱一次对话。
+
+本项目采用 **「个人微信（通过企业微信微信插件零距离直连） + 阿里云轻量网关 + Tailscale 内网穿透 + Windows 本机安全代理」** 架构，把所有常用日常能力都塞进微信同一个对话框里：
+
+---
+
+## 核心特性一览
+
+### 1. 日常 0-Token 秒回通道（不花一分钱 API 费）
+直接发口语或短指令，本地正则直通执行，**`<200ms` 秒回，0 Token 消耗**：
+- **设备状态**：`状态`、`电脑开着吗`、`日志`
+- **倒计时提醒**：`10分钟后提醒我喝水`、`2小时后叫我开会`（自动生成一次性调度任务到点推送）
+- **定时任务管理**：`任务`、`取消任务 JOB-XXX`
+- **长期记忆本**：`记住 我常用 D:\Work`、`记忆`、`忘记 #1`
+- **待办清单**：`添加待办 交水电费`、`待办`、`完成待办 1`
+- **极简记账**：`花了 35 咖啡`、`记账 28 午饭`、`今日账单`、`本周账单`、`本月账单`（内置关键词自动分类餐饮/交通/数码/学习/日用/娱乐）
+- **随手记**：`帮我随手记一下 今天修了某某Bug`（同步写个人知识库/Memos API）
+
+### 2. DeepSeek V3 29 个自然语言工具 + 92% 前缀缓存省钱
+- 聊天对话、复杂指令、联网搜索（Tavily + Bing fallback，带防 SSRF 拦截）、读写整理电脑文件、排版生成博客草稿等全部走 DeepSeek Function Calling。
+- **静态 System Prompt + 尾部注入长期记忆与时间**，实测第 2 轮对话**前缀缓存命中率约 92.8%**，单次连续对话费用压到极低水平。
+
+### 3. 五大高阶助理能力
+1. **自然语言定时任务引擎**：支持 `once`（倒计时/定点）、`daily`（如"每天早上9点半自动发我睡眠/天气总结"）、`weekly`（工作日定时提醒），支持 0-Token 提醒/巡检 与 AI 复杂汇总三种动作类型。
+2. **电脑文件直传微信**：微信说一句 *"把电脑 D:\workfiles\report.pdf 发我"*，网关通过 Tailscale 从电脑安全拉取 `<= 20 MB` 文件，走企业微信临时素材接口直接把原文件/原图推到你的微信聊天框。
+3. **长期个人记忆本**：SQLite 持久化保存偏好、常用目录、个人习惯（上限 30 条紧凑摘要），跨天清除了短时聊天窗口后依然记得你的习惯。
+4. **微信发图自动 OCR 识字 / 视觉扩展**：发一张截图或照片到对话框，阿里云本地 `tesseract-ocr`（中英双语 `chi_sim+eng`，平时 0 常驻内存）秒级提取文字后交给 AI 总结/记账/排错；也预留 `VISION_API_*` 与 `ASR_API_*` 接口。
+5. **7×24 小时后台主动巡检守护**：每 30 分钟后台静默检测各守护进程存活状态、服务器磁盘剩余空间（>=88% 告警）与可用内存（<120MB 告警），同类型异常自带 6 小时冷却节流，不刷屏只保平安。
+
+### 4. 三级防线保护自家电脑（L1 / L2 / L3 + 回滚快照）
+- **L1 绿灯**：工作盘（D/E 盘）完整文件增删改查、运行测试脚本免验证；所有覆写/Patch 前自动生成快照备份（支持按 `backup_id` 一键回滚），软删除移入 `_MuseTrash`。
+- **L2 黄灯（TOTP 硬件动态码）**：写/改/删 `C:\` 系统盘、读取 `.ssh`/`.env`/`.pem`/浏览器凭据、执行 `reg`/`sc`/`netsh`/`Stop-Process` 等高危命令时，**服务端物理拦截并返回 HTTP 202**，必须看一眼手机 Authenticator 的 **6 位动态验证码** 回复确认后才执行。
+- **L3 红灯**：`format`/`diskpart`、`System32` 写入、窃密工具及代理自身源码/`.env`/`audit.db` 永久封禁。
+
+---
+
+## 目录结构
+
+```text
+wechat-ai-pc-hub/
+├── pc-agent/                        # 运行在 Windows 电脑端的本地执行代理 (:8765)
+│   ├── app.py                       # FastAPI 路由 + 文件原始流下载 + TOTP 审批验证
+│   ├── policy.py                    # 三层权限引擎 (L1 / L2 / L3)
+│   ├── storage.py                   # SQLite 审计日志 + 自动快照备份 + 软删除回收站
+│   ├── run_server.py                # 兼容 pythonw.exe 的后台静默守护入口
+│   ├── install-windows.ps1          # Windows 一键部署（venv + 密钥 + TOTP 二维码 + 开机自启）
+│   ├── .env.example
+│   ├── requirements.txt
+│   └── tests/test_policy_and_api.py # 完整策略与回滚单测 (7 passed)
+├── gateway/                         # 运行在阿里云 Ubuntu 服务器的公网网关 (:8003)
+│   ├── app.py                       # FastAPI 网关入口 + 企微回调验证 + 电脑文件直传接口
+│   ├── wecom_bot.py                 # 0-Token 指令引擎 + DeepSeek 29 工具 + OCR/ASR + 守护协程
+│   ├── hub_store.py                 # 定时任务 / 长期记忆 / 待办 / 记账 / 告警节流 SQLite 存储
+│   ├── web_tools.py                 # 联网搜索 (Tavily / Bing) + 防 SSRF 网页正文提取
+│   ├── wechat_notifier.py           # 企业微信 UTF-8 智能分段推送 + 图片/文件素材上传下载
+│   ├── install-ubuntu.sh            # Ubuntu 一键部署脚本
+│   ├── systemd/muse-pc-gateway.service.example
+│   ├── .env.example
+│   └── requirements.txt
+└── docs/
+    └── architecture-and-security.md # 全链路架构、92% 缓存原理与 2C2G 避坑指南
+```
+
+---
+
+## 四步零基础部署指南
+
+### 第一步：建立电脑与云服务器的 Tailscale 加密内网
+1. 在 Windows 电脑和阿里云 Ubuntu 服务器分别安装 [Tailscale](https://tailscale.com/download) 并登录同一账号。
+2. 分别执行 `tailscale ip -4` 记录下 **电脑端 IP**（如 `100.64.0.10`）和 **服务器 IP**（如 `100.64.0.2`）。
+> 如遇企业内网/校园网 P2P 打洞困难，可顺便用另一套轻量自建方案搭建私有 DERP 中转节点。
+
+### 第二步：在 Windows 电脑部署 `pc-agent`
+1. 克隆仓库并进入 `pc-agent` 目录，以管理员身份运行 PowerShell：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -ServerTailscaleIp "100.64.0.2"
+   ```
+2. 脚本会自动创建虚拟环境、生成随机通信密钥 `AGENT_SECRET` 与 `totp_setup_qr.png`，并注册开机无窗口自启任务。
+3. 打开手机 Microsoft Authenticator 或 Google Authenticator 扫描 `totp_setup_qr.png` 绑定 6 位动态码，同时记下 `.env` 中的 `AGENT_SECRET`。
+4. 运行单元测试确认策略引擎工作正常：
+   ```powershell
+   .\.venv\Scripts\pytest.exe tests\test_policy_and_api.py -v
+   ```
+
+### 第三步：在阿里云 Ubuntu 部署 `gateway`
+1. 上传 `gateway/` 目录到服务器，执行一键安装脚本：
+   ```bash
+   sudo bash install-ubuntu.sh
+   ```
+2. 编辑 `/etc/muse-pc-gateway/.env`，填入：
+   - `PC_AGENT_BASE_URL=http://<你的电脑Tailscale IP>:8765`
+   - `PC_AGENT_SECRET=<刚才电脑生成的 AGENT_SECRET>`
+   - `DEEPSEEK_API_KEY=sk-...`
+   - `TAVILY_API_KEY=tvly-...`（可选，每月 1000 次免费联网搜索）
+   - 企业微信 `WECOM_CORP_ID`、`WECOM_AGENT_ID`、`WECOM_AGENT_SECRET`、`WECOM_CALLBACK_TOKEN`、`WECOM_ENCODING_AES_KEY`
+3. 在 Nginx 80 端口（或已配置证书的域名站点）转发企业微信回调：
+   ```nginx
+   location = /wecom/callback {
+       proxy_pass http://127.0.0.1:8003/wecom/callback;
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;
+   }
+   ```
+4. 重启网关：`sudo systemctl restart muse-pc-gateway`
+
+### 第四步：接入个人微信（企微自建应用 + 微信插件）
+1. 注册一个个人免费企业微信，新建自建应用，记下 `CorpID`、`AgentId`、`Secret`。
+2. 在应用后台 **接收消息 -> 设置 API 接收** 中填写 URL（如 `http://<公网IP>/wecom/callback`）、随机生成的 `Token` 和 `EncodingAESKey` 并保存（注意先填 `.env` 重启网关再点保存校验）。
+3. 在企业微信后台 **我的企业 -> 微信插件** 中用**个人微信扫码关注**。之后在普通微信聊天列表里就能直接收发消息、发图 OCR 和收发电脑文件了！
+
+---
+
+## 免责声明与安全建议
+
+- **请勿对公网直接开放 8765 端口**，`pc-agent` 仅应通过 Tailscale 内网被云端网关访问，且务必保留 `ALLOWED_CLIENT_IPS` 白名单。
+- 如使用个人敏感数据目录或财务脚本，请妥善保管 `.env` 与手机 TOTP 验证器，切勿将真实密钥提交到代码仓库。

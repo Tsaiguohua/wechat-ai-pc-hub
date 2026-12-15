@@ -1,0 +1,21 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+totp_setup_qr.png
+
+# Python & Venv
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime SQLite & Logs
+pc-agent/data/
+*.db
+*.db-wal
+*.db-shm
+*.log

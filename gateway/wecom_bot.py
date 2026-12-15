@@ -1,0 +1,1082 @@
+"""企业微信双向机器人引擎：零费用快捷指令 + DeepSeek 自然语言 AI 全能助手（高缓存命中低成本版）。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextvars
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import httpx
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from fastapi import HTTPException
+
+import hub_store
+from web_tools import fetch_webpage, web_search
+from wechat_notifier import download_wecom_media, send_wechat_file, send_wechat_notification
+
+logger = logging.getLogger("wecom_bot")
+
+DEFAULT_DB_PATH = "/var/lib/muse-pc-gateway/wecom_bot.db"
+MEDIA_TMP_DIR = Path(os.getenv("WECOM_MEDIA_TMP_DIR", "/var/lib/muse-pc-gateway/media"))
+_CURRENT_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_USER_ID", default="")
+
+
+def _get_active_user() -> str:
+    return (_CURRENT_USER_ID.get() or os.getenv("WECOM_TO_USER", "").strip() or "@all").strip()
+
+
+HELP_TEXT = """【0费用秒回（不花余额）】
+- 状态 / 睡眠 / 健康 / 日志
+- 帮助 / 重置对话（清空多轮上下文，保留长期记忆）
+- 帮我随手记一下 内容（直接上站且与Muse互通）
+- 10分钟后提醒我喝水（倒计时提醒，0 Token）
+- 任务 / 取消任务 JOB-XXX（查看或管理定时任务）
+- 记住 我习惯用vscode / 记忆 / 忘记 #1
+- 待办 / 添加待办 交水电费 / 完成待办 1
+- 花了 35 咖啡 / 记账 28 午饭 / 本月账单 / 今日账单
+
+【自然语言直聊（DeepSeek 联网+全工具）】
+- "每天早上9点半自动发我昨晚睡眠总结"
+- "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
+- "帮我搜今天海外 AI 圈动态并存为随手记"
+- 发送图片/截图：自动 OCR 识字提取并交由 AI 处理
+（改 C盘/读密钥/高危命令会自动拦截索要 6位动态码）"""
+
+# 静态不变的系统提示词（确保命中 DeepSeek 前缀缓存，切勿拼入动态时间或用户记忆）
+SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、日程事务与全球联网 AI 助理，通过个人微信回复。
+
+可用工具：
+1. web_search / fetch_webpage：搜国内外新闻与技术资料、读取公开网页正文（新闻设 topic='news'，回复简附来源）。
+2. get_server_and_pc_status / get_health_summary：查阿里云/电脑状态及三星健康睡眠步数。
+3. create_memo / list_memos / archive_memos / list_blog_articles / publish_blog_article：随手记与博客发布（与 /memos/ 及 Muse 互通；未说直接发布时 article 默认 draft；口语说记一下时整理并加 #标签 调 create_memo）。
+4. search_knowledge_base / read_kb_page：查 5 套专业知识库和文章。
+5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件直接发到微信。
+6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
+7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
+
+规则：
+- 使用精简纯文本中文回复，适合手机阅读，少用复杂 Markdown。
+- 实事求是：必须先调工具再作答；用户说"记住..."、"以后注意..."时调 manage_memory 存入长期记忆。
+- 电脑返回 status='approval_required' (202) 时暂停并展示 request_id、summary、reason，索要手机 Authenticator 6位验证码后再调 pc_confirm_approval；返回 403 则告知不可执行。"""
+
+# -------------------- 精简版 29 工具 Schema（极致压缩 Token + 稳定前缀缓存） --------------------
+
+TOOLS_SCHEMA: list[dict[str, Any]] = [
+    {"type": "function", "function": {"name": "get_server_and_pc_status", "description": "查阿里云服务与电脑CPU/内存/GPU/磁盘", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "get_health_summary", "description": "查最近N天三星健康睡眠/步数/心率/血氧", "parameters": {"type": "object", "properties": {"days": {"type": "integer", "minimum": 1, "maximum": 14, "default": 2}}, "required": []}}},
+    {"type": "function", "function": {"name": "create_memo", "description": "保存随手记（可带#标签）", "parameters": {"type": "object", "properties": {"content": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "visibility": {"type": "string", "enum": ["public", "private"], "default": "public"}}, "required": ["content"]}}},
+    {"type": "function", "function": {"name": "list_memos", "description": "查随手记列表", "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": ["inbox", "archived", "all"], "default": "inbox"}, "days": {"type": "integer", "minimum": 1, "maximum": 365}, "q": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15}}, "required": []}}},
+    {"type": "function", "function": {"name": "archive_memos", "description": "批量归档随手记并关联文章slug", "parameters": {"type": "object", "properties": {"memo_ids": {"type": "array", "items": {"type": "integer"}}, "linked_article_slug": {"type": "string"}}, "required": ["memo_ids"]}}},
+    {"type": "function", "function": {"name": "list_blog_articles", "description": "列博客已发布文章与草稿", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "publish_blog_article", "description": "排版存草稿(draft)或上线发布(publish)博客文章", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "content_markdown": {"type": "string"}, "topic": {"type": "string", "enum": ["embedded", "linux", "cpp", "edge-ai"], "default": "linux"}, "description": {"type": "string", "default": ""}, "slug": {"type": "string"}, "mode": {"type": "string", "enum": ["publish", "draft"], "default": "draft"}, "archive_memo_ids": {"type": "array", "items": {"type": "integer"}, "default": []}}, "required": ["title", "content_markdown"]}}},
+    {"type": "function", "function": {"name": "search_knowledge_base", "description": "全文检索博客5套知识库与文章", "parameters": {"type": "object", "properties": {"q": {"type": "string"}, "library": {"type": "string", "enum": ["embedded", "interview", "edge-ai", "cpp-book", "c-oop-embedded", "articles"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 6}}, "required": ["q"]}}},
+    {"type": "function", "function": {"name": "read_kb_page", "description": "按page_id读取知识库正文", "parameters": {"type": "object", "properties": {"page_id": {"type": "integer"}}, "required": ["page_id"]}}},
+    {"type": "function", "function": {"name": "web_search", "description": "全球联网搜索中英文新闻/技术/金融资讯", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "海外资讯用英文关键词更佳"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4}, "topic": {"type": "string", "enum": ["general", "news", "finance"], "default": "general"}, "days": {"type": "integer", "minimum": 1, "maximum": 30}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "fetch_webpage", "description": "提取公开/海外网页正文", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer", "minimum": 500, "maximum": 15000, "default": 6000}}, "required": ["url"]}}},
+    {"type": "function", "function": {"name": "pc_list_files", "description": "列电脑目录内容", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean", "default": False}, "max_entries": {"type": "integer", "default": 100}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_search_files", "description": "搜电脑文件名或内容", "parameters": {"type": "object", "properties": {"root_path": {"type": "string"}, "name_pattern": {"type": "string"}, "content_keyword": {"type": "string"}, "max_results": {"type": "integer", "default": 30}}, "required": ["root_path"]}}},
+    {"type": "function", "function": {"name": "pc_read_file", "description": "读电脑文件", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer", "default": 1}, "end_line": {"type": "integer"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_write_file", "description": "写入电脑文件(覆盖前自动备份)", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "pc_patch_file", "description": "局部替换修改电脑代码/文本(自动备份)", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}, "replace_all": {"type": "boolean", "default": False}}, "required": ["path", "target", "replacement"]}}},
+    {"type": "function", "function": {"name": "pc_mkdir", "description": "新建电脑文件夹", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_move_file", "description": "移动或重命名电脑文件/目录", "parameters": {"type": "object", "properties": {"src": {"type": "string"}, "dst": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}}, "required": ["src", "dst"]}}},
+    {"type": "function", "function": {"name": "pc_copy_file", "description": "复制备份电脑文件/目录", "parameters": {"type": "object", "properties": {"src": {"type": "string"}, "dst": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}}, "required": ["src", "dst"]}}},
+    {"type": "function", "function": {"name": "pc_delete_file", "description": "软删除电脑文件至回收区", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_restore_backup", "description": "按backup_id还原电脑文件", "parameters": {"type": "object", "properties": {"backup_id": {"type": "string"}}, "required": ["backup_id"]}}},
+    {"type": "function", "function": {"name": "pc_run_command", "description": "在电脑执行命令并记日志", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}, "shell": {"type": "string", "enum": ["powershell", "cmd"], "default": "powershell"}, "timeout_seconds": {"type": "integer", "default": 60}}, "required": ["command", "cwd"]}}},
+    {"type": "function", "function": {"name": "pc_audit_recent", "description": "查电脑最近操作与测试日志", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_confirm_approval", "description": "用6位TOTP动态码放行L2审批单", "parameters": {"type": "object", "properties": {"request_id": {"type": "string"}, "totp_code": {"type": "string"}}, "required": ["request_id", "totp_code"]}}},
+    {"type": "function", "function": {"name": "pc_send_file_to_wechat", "description": "提取电脑<=20MB文件并直接发到微信", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "manage_schedule", "description": "创建/查看/停用/删除定时提醒与定时任务", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete", "pause", "resume"]}, "title": {"type": "string"}, "schedule_type": {"type": "string", "enum": ["once", "daily", "weekly"]}, "action_type": {"type": "string", "enum": ["reminder", "fast_cmd", "ai_prompt"], "default": "reminder"}, "payload": {"type": "string", "description": "reminder写提醒正文; fast_cmd写状态/睡眠/日志; ai_prompt写提示词"}, "delay_minutes": {"type": "number"}, "run_at": {"type": "string", "description": "YYYY-MM-DD HH:MM 或 HH:MM"}, "time_of_day": {"type": "string", "description": "HH:MM"}, "weekdays": {"type": "string", "description": "1-7逗号分隔"}, "job_id": {"type": "string"}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "manage_memory", "description": "保存/查看/删除用户长期个人记忆", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete"]}, "content": {"type": "string"}, "category": {"type": "string", "default": "general"}, "mem_id": {"type": "integer"}, "keyword": {"type": "string"}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "manage_todo", "description": "管理待办事项(添加/列出/完成/删除)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "done", "delete"]}, "content": {"type": "string"}, "due_hint": {"type": "string"}, "todo_id": {"type": "integer"}, "keyword": {"type": "string"}, "include_done": {"type": "boolean", "default": False}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "manage_expense", "description": "记账/查看消费统计/删除账目", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "summary", "delete"]}, "amount": {"type": "number"}, "note": {"type": "string"}, "category": {"type": "string"}, "period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "month"}, "expense_id": {"type": "integer"}}, "required": ["action"]}}},
+]
+
+# -------------------- SQLite 去重与短期多轮记忆 --------------------
+
+
+def _get_db_path() -> Path:
+    p = Path(os.getenv("WECOM_BOT_DB", DEFAULT_DB_PATH))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+@contextmanager
+def _db_conn():
+    conn = sqlite3.connect(str(_get_db_path()), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_bot_db() -> None:
+    with _db_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS seen_msgs (
+                msg_id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_history(user_id, id DESC);
+            """
+        )
+
+
+def _mark_msg_seen_if_new(msg_id: str) -> bool:
+    if not msg_id:
+        return True
+    now_ts = int(time.time())
+    with _db_conn() as conn:
+        conn.execute("DELETE FROM seen_msgs WHERE created_at < ?", (now_ts - 172800,))
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO seen_msgs (msg_id, created_at) VALUES (?, ?)",
+            (msg_id, now_ts),
+        )
+        return cur.rowcount == 1
+
+
+def _load_recent_history(user_id: str, limit: int = 6, max_age_seconds: int = 1800) -> list[dict[str, str]]:
+    cutoff = int(time.time()) - max_age_seconds
+    with _db_conn() as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM chat_history WHERE user_id = ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+            (user_id, cutoff, limit),
+        ).fetchall()
+    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+
+def _append_history(user_id: str, role: str, content: str) -> None:
+    now_ts = int(time.time())
+    with _db_conn() as conn:
+        conn.execute(
+            "INSERT INTO chat_history (user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, role, content[:800], now_ts),
+        )
+        conn.execute(
+            """
+            DELETE FROM chat_history
+            WHERE user_id = ? AND id NOT IN (
+                SELECT id FROM chat_history WHERE user_id = ? ORDER BY id DESC LIMIT 30
+            )
+            """,
+            (user_id, user_id),
+        )
+
+
+def _clear_history(user_id: str) -> None:
+    with _db_conn() as conn:
+        conn.execute("DELETE FROM chat_history WHERE user_id = ?", (user_id,))
+
+
+# -------------------- 企业微信 XML 验签与 AES 解密 --------------------
+
+
+def decrypt_wecom_xml(msg_signature: str, timestamp: str, nonce: str, raw_xml: str) -> dict[str, str]:
+    token = os.getenv("WECOM_CALLBACK_TOKEN", "").strip()
+    aes_key_b64 = os.getenv("WECOM_ENCODING_AES_KEY", "").strip()
+    corp_id = os.getenv("WECOM_CORP_ID", "").strip()
+    if not token or not aes_key_b64 or not corp_id:
+        raise HTTPException(status_code=500, detail="WeCom callback credentials not configured")
+
+    root = ET.fromstring(raw_xml)
+    encrypt_el = root.find("Encrypt")
+    if encrypt_el is None or not encrypt_el.text:
+        raise HTTPException(status_code=400, detail="Missing Encrypt element in XML")
+    encrypt_str = encrypt_el.text.strip()
+
+    sig_input = "".join(sorted([token, timestamp, nonce, encrypt_str])).encode("utf-8")
+    expected_sig = hashlib.sha1(sig_input).hexdigest()
+    if not hmac.compare_digest(expected_sig, msg_signature.strip()):
+        raise HTTPException(status_code=403, detail="Invalid msg_signature")
+
+    aes_key = base64.b64decode(aes_key_b64 + "=")
+    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(aes_key[:16]))
+    decryptor = cipher.decryptor()
+    raw_dec = decryptor.update(base64.b64decode(encrypt_str)) + decryptor.finalize()
+    pad = raw_dec[-1]
+    if pad < 1 or pad > 32:
+        raise HTTPException(status_code=400, detail="Invalid PKCS7 padding")
+    buf = raw_dec[:-pad]
+    msg_len = int.from_bytes(buf[16:20], "big")
+    inner_xml = buf[20 : 20 + msg_len].decode("utf-8")
+    receive_id = buf[20 + msg_len :].decode("utf-8")
+    if receive_id != corp_id:
+        raise HTTPException(status_code=403, detail="CorpID mismatch")
+
+    msg_root = ET.fromstring(inner_xml)
+    return {child.tag: (child.text or "").strip() for child in msg_root}
+
+
+# -------------------- 内部服务调用 & 工具分发 --------------------
+
+
+async def _call_pc_local_gateway(method: str, path: str, payload: dict[str, Any] | None = None, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    key = os.getenv("MUSE_PC_API_KEY", "").strip()
+    url = f"http://127.0.0.1:8003{path}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(65.0, connect=4.0)) as client:
+            r = await client.request(method, url, headers={"X-API-Key": key}, json=payload, params=params)
+        try:
+            data = r.json()
+        except Exception:
+            data = {"raw": r.text}
+        if isinstance(data, dict) and "http_status" not in data:
+            data["http_status"] = r.status_code
+        return data
+    except Exception as exc:
+        return {"status": "error", "detail": str(exc)}
+
+
+async def _call_shealth(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = os.getenv("SHEALTH_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    key = os.getenv("SHEALTH_READ_API_KEY", "").strip()
+    if not key:
+        return {"status": "error", "detail": "未配置 SHEALTH_READ_API_KEY"}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(f"{base}{path}", headers={"Authorization": f"Bearer {key}"}, params=params)
+    try:
+        return r.json()
+    except Exception:
+        return {"http_status": r.status_code, "raw": r.text}
+
+
+async def _call_blog_kb(
+    method: str,
+    path: str,
+    write: bool = False,
+    params: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    base = os.getenv("BLOG_KB_BASE_URL", "http://127.0.0.1:8002").rstrip("/")
+    key = os.getenv("BLOG_KB_WRITE_API_KEY" if write else "BLOG_KB_READ_API_KEY", "").strip()
+    if not key:
+        return {"status": "error", "detail": "未配置 BLOG_KB API Key"}
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        r = await client.request(method, f"{base}{path}", headers={"Authorization": f"Bearer {key}"}, params=params, json=payload)
+    try:
+        return r.json()
+    except Exception:
+        return {"http_status": r.status_code, "raw": r.text}
+
+
+async def _tool_get_status(_: dict[str, Any]) -> dict[str, Any]:
+    srv = await _call_pc_local_gateway("GET", "/api/v1/server/status")
+    pc = await _call_pc_local_gateway("GET", "/api/v1/pc/status") if srv.get("pc_online") else {"status": "pc_offline"}
+    return {"server": srv, "pc": pc}
+
+
+async def _tool_get_health(args: dict[str, Any]) -> dict[str, Any]:
+    days = int(args.get("days", 2))
+    return await _call_shealth("/api/v1/summary/recent", params={"days": days})
+
+
+async def _tool_create_memo(args: dict[str, Any]) -> dict[str, Any]:
+    payload = {
+        "content": args["content"],
+        "tags": args.get("tags"),
+        "visibility": args.get("visibility", "public"),
+    }
+    return await _call_blog_kb("POST", "/api/kb/memos", write=True, payload=payload)
+
+
+async def _tool_list_memos(args: dict[str, Any]) -> dict[str, Any]:
+    params: dict[str, Any] = {"status": args.get("status", "inbox"), "limit": int(args.get("limit", 15))}
+    if args.get("days") is not None:
+        params["days"] = int(args["days"])
+    if args.get("q"):
+        params["q"] = args["q"]
+    return await _call_blog_kb("GET", "/api/kb/memos", write=False, params=params)
+
+
+async def _tool_search_kb(args: dict[str, Any]) -> dict[str, Any]:
+    params: dict[str, Any] = {"q": args["q"], "limit": int(args.get("limit", 6))}
+    if args.get("library"):
+        params["library"] = args["library"]
+    return await _call_blog_kb("GET", "/api/kb/search", write=False, params=params)
+
+
+async def _tool_read_kb_page(args: dict[str, Any]) -> dict[str, Any]:
+    pid = int(args["page_id"])
+    return await _call_blog_kb("GET", f"/api/kb/page/{pid}", write=False)
+
+
+async def _tool_archive_memos(args: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {"memo_ids": args["memo_ids"]}
+    if args.get("linked_article_slug"):
+        payload["linked_article_slug"] = args["linked_article_slug"]
+    return await _call_blog_kb("POST", "/api/kb/memos/archive", write=True, payload=payload)
+
+
+async def _tool_list_articles(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_blog_kb("GET", "/api/kb/articles", write=False)
+
+
+async def _tool_publish_article(args: dict[str, Any]) -> dict[str, Any]:
+    payload = {
+        "title": args["title"],
+        "content_markdown": args["content_markdown"],
+        "topic": args.get("topic", "linux"),
+        "description": args.get("description", ""),
+        "slug": args.get("slug"),
+        "mode": args.get("mode", "draft"),
+        "archive_memo_ids": args.get("archive_memo_ids") or [],
+    }
+    return await _call_blog_kb("POST", "/api/kb/articles/publish", write=True, payload=payload, timeout=90.0)
+
+
+async def _tool_pc_confirm_approval(args: dict[str, Any]) -> dict[str, Any]:
+    res = await _call_pc_local_gateway("POST", "/api/v1/approvals/confirm", payload=args)
+    if isinstance(res, dict) and isinstance(res.get("result"), dict) and res["result"].get("content_base64"):
+        r_obj = res["result"]
+        try:
+            raw_bytes = base64.b64decode(r_obj["content_base64"])
+            send_res = await asyncio.to_thread(
+                send_wechat_file,
+                raw_bytes,
+                r_obj.get("filename") or "file.bin",
+                _get_active_user(),
+            )
+            r_obj.pop("content_base64", None)
+            res["wechat_file_send"] = send_res
+        except Exception as exc:
+            r_obj.pop("content_base64", None)
+            res["wechat_file_send"] = {"sent": False, "reason": str(exc)}
+    return res
+
+
+async def _tool_pc_send_file_to_wechat(args: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/files/send_to_wechat",
+        payload={"path": args["path"], "to_user": _get_active_user()},
+    )
+
+
+async def _tool_manage_schedule(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    act = args.get("action", "list")
+    if act == "list":
+        return {"jobs": hub_store.list_scheduled_jobs(uid, include_disabled=True)}
+    if act == "add":
+        delay_sec = float(args.get("delay_minutes") or 0) * 60.0
+        job = hub_store.add_scheduled_job(
+            user_id=uid,
+            title=args.get("title") or args.get("payload") or "定时任务",
+            schedule_type=args.get("schedule_type") or "once",
+            action_type=args.get("action_type") or "reminder",
+            payload=args.get("payload") or args.get("title") or "时间到了",
+            delay_seconds=delay_sec,
+            run_at=args.get("run_at") or "",
+            time_of_day=args.get("time_of_day") or "",
+            weekdays=args.get("weekdays") or "",
+        )
+        return {"status": "ok", "job": job}
+    if act in {"delete", "pause", "resume"}:
+        job_id = args.get("job_id") or ""
+        if not job_id:
+            return {"status": "error", "detail": "请提供 job_id"}
+        return hub_store.update_scheduled_job(uid, job_id, mode=act)
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
+async def _tool_manage_memory(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    act = args.get("action", "list")
+    if act == "list":
+        return {"memories": hub_store.list_memories(uid)}
+    if act == "add":
+        return {"status": "ok", "memory": hub_store.add_memory(uid, args.get("content", ""), args.get("category", "general"))}
+    if act == "delete":
+        return hub_store.delete_memory(uid, mem_id=args.get("mem_id"), keyword=args.get("keyword"))
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
+async def _tool_manage_todo(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    act = args.get("action", "list")
+    if act == "list":
+        return {"todos": hub_store.list_todos(uid, include_done=bool(args.get("include_done", False)))}
+    if act == "add":
+        return {"status": "ok", "todo": hub_store.add_todo(uid, args.get("content", ""), args.get("due_hint", ""))}
+    if act == "done":
+        return hub_store.complete_todo(uid, todo_id=args.get("todo_id"), keyword=args.get("keyword"))
+    if act == "delete":
+        tid = args.get("todo_id")
+        if tid is None:
+            return {"status": "error", "detail": "删除待办需要 todo_id"}
+        return hub_store.delete_todo(uid, int(tid))
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
+async def _tool_manage_expense(args: dict[str, Any]) -> dict[str, Any]:
+    uid = _get_active_user()
+    act = args.get("action", "summary")
+    if act == "add":
+        return {"status": "ok", "expense": hub_store.add_expense(uid, float(args.get("amount", 0)), args.get("note", ""), args.get("category", ""))}
+    if act == "summary":
+        return hub_store.get_expense_summary(uid, period=args.get("period", "month"))
+    if act == "delete":
+        eid = args.get("expense_id")
+        if eid is None:
+            return {"status": "error", "detail": "删除账目需要 expense_id"}
+        return hub_store.delete_expense(uid, int(eid))
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
+TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
+    "get_server_and_pc_status": _tool_get_status,
+    "get_health_summary": _tool_get_health,
+    "create_memo": _tool_create_memo,
+    "list_memos": _tool_list_memos,
+    "archive_memos": _tool_archive_memos,
+    "list_blog_articles": _tool_list_articles,
+    "publish_blog_article": _tool_publish_article,
+    "search_knowledge_base": _tool_search_kb,
+    "read_kb_page": _tool_read_kb_page,
+    "web_search": web_search,
+    "fetch_webpage": fetch_webpage,
+    "pc_list_files": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/list", payload=a),
+    "pc_search_files": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/search", payload=a),
+    "pc_read_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/read", payload=a),
+    "pc_write_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/write", payload=a),
+    "pc_patch_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/patch", payload=a),
+    "pc_mkdir": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/mkdir", payload=a),
+    "pc_move_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/move", payload=a),
+    "pc_copy_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/copy", payload=a),
+    "pc_delete_file": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/delete", payload=a),
+    "pc_restore_backup": lambda a: _call_pc_local_gateway("POST", "/api/v1/files/restore_backup", payload=a),
+    "pc_run_command": lambda a: _call_pc_local_gateway("POST", "/api/v1/commands/run", payload=a),
+    "pc_audit_recent": lambda a: _call_pc_local_gateway("GET", "/api/v1/audit/recent", params={"limit": int(a.get("limit", 15))}),
+    "pc_confirm_approval": _tool_pc_confirm_approval,
+    "pc_send_file_to_wechat": _tool_pc_send_file_to_wechat,
+    "manage_schedule": _tool_manage_schedule,
+    "manage_memory": _tool_manage_memory,
+    "manage_todo": _tool_manage_todo,
+    "manage_expense": _tool_manage_expense,
+}
+
+# -------------------- 模式 A：零费用极速快捷指令（含自然短句直通） --------------------
+
+_FAST_STATUS_PHRASES = {"状态", "电脑状态", "查状态", "服务器状态", "电脑开着吗", "电脑开着没"}
+_FAST_HEALTH_PHRASES = {"睡眠", "昨晚睡眠", "查睡眠", "健康", "今天步数", "查健康", "健康数据"}
+_FAST_LOG_PHRASES = {"日志", "看日志", "操作日志", "最近日志"}
+_FAST_JOBS_PHRASES = {"任务", "定时任务", "查看任务", "提醒列表"}
+_FAST_MEMORY_PHRASES = {"记忆", "我的记忆", "查看记忆", "长期记忆"}
+_FAST_TODO_PHRASES = {"待办", "我的待办", "查看待办", "待办清单"}
+_FAST_EXPENSE_PERIODS = {
+    "账单": "month",
+    "本月账单": "month",
+    "查账单": "month",
+    "记账汇总": "month",
+    "今日账单": "today",
+    "今天账单": "today",
+    "本周账单": "week",
+    "全部账单": "all",
+}
+_COUNTDOWN_RE = re.compile(
+    r"^(?:帮我|请)?(\d+(?:\.\d+)?)\s*(秒钟?|分钟?|分|小时|个小时)(?:后|之后)\s*(?:提醒我?|叫我|通知我?)\s*[:：,，]?\s*(.+)$"
+)
+_JOB_CTRL_RE = re.compile(r"^(取消任务|删除任务|暂停任务|恢复任务)\s+([A-Za-z0-9-]+)$")
+_MEM_ADD_RE = re.compile(r"^(?:请)?记住\s*[:：,，]?\s*(.+)$")
+_MEM_DEL_RE = re.compile(r"^(?:忘记|删除记忆)\s*#?(.+)$")
+_TODO_ADD_RE = re.compile(r"^(?:添加待办|新增待办|待办\+)\s*[:：,，]?\s*(.+)$")
+_TODO_DONE_RE = re.compile(r"^(?:完成待办|做完了)\s*#?(.+)$")
+_EXP_NUM_FIRST_RE = re.compile(r"^(?:记账|消费|花了)\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|块|rmb|￥)?\s*(.+)$", re.I)
+_EXP_NOTE_FIRST_RE = re.compile(r"^(?:记账|消费|花了)\s*([^0-9\n]{1,20}?)\s*([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|块|rmb|￥)?$", re.I)
+_MEMO_QUERY_BLOCK_RE = re.compile(
+    r"(?:整理|查看|看看|列出|列表|有哪些|几条|发一篇|发布|草稿|归档|删除|搜索|总结|对比|怎么)"
+)
+_MEMO_NATURAL_RE = re.compile(
+    r"^(?:帮我|请帮我|麻烦)?(?:随手记|记)(?:一下|一条|个)?\s*[:：,，]?\s*(.+)$",
+    re.S,
+)
+
+
+def extract_fast_memo_text(clean_text: str) -> str | None:
+    """识别直接写入随手记的自然短句，同时放行查询/整理/发布类意图去 DeepSeek。"""
+    if _MEMO_QUERY_BLOCK_RE.search(clean_text):
+        return None
+    m = _MEMO_NATURAL_RE.match(clean_text)
+    if not m:
+        return None
+    memo_text = m.group(1).strip()
+    if len(memo_text) < 2 or memo_text.endswith(("?", "？", "吗", "呢")):
+        return None
+    return memo_text
+
+
+def _format_health_quick(data: dict[str, Any]) -> str:
+    if data.get("status") == "error":
+        return f"查询三星健康失败：{data.get('detail')}"
+    days_list = data.get("days") or data.get("summaries") or []
+    if not days_list:
+        return "最近 2 天暂未查到三星健康同步记录。"
+    lines = []
+    for d in days_list[:2]:
+        dt = d.get("date", "未知日期")
+        steps = d.get("steps", "-")
+        cal = d.get("active_calories", d.get("calories", "-"))
+        hr = d.get("avg_hr", d.get("heart_rate_avg", "-"))
+        spo2 = d.get("spo2_avg", "-")
+        sleep_min = d.get("sleep_actual_minutes") or d.get("sleep_minutes") or d.get("sleep_total_minutes")
+        sleep_str = f"{round(float(sleep_min) / 60, 1)}h" if sleep_min is not None else "-"
+        score = d.get("sleep_score", "-")
+        energy = d.get("energy_score", "-")
+        lines.append(f"[{dt}]\n步数:{steps} | 热量:{cal} | 均心率:{hr} | 血氧:{spo2}\n实际睡眠:{sleep_str} (评分:{score}) | 能量:{energy}")
+    return "\n\n".join(lines)
+
+
+async def _try_fast_command(user_id: str, text: str) -> str | None:
+    clean = text.strip()
+    low = clean.lower()
+
+    if low in {"帮助", "help", "?", "？", "指令"}:
+        return HELP_TEXT
+
+    if clean in {"重置对话", "清空记忆", "新对话", "clear", "reset"}:
+        _clear_history(user_id)
+        return "已清空当前微信短时多轮对话（长期记忆本、定时任务与待办记账保留）。"
+
+    if clean in _FAST_STATUS_PHRASES:
+        res = await _tool_get_status({})
+        srv = res.get("server", {})
+        pc = res.get("pc", {})
+        svcs = srv.get("services", {})
+        bad = [k for k, v in svcs.items() if v != "active"]
+        srv_line = f"阿里云：全部 {len(svcs)} 项服务正常" if not bad else f"阿里云异常项：{','.join(bad)}"
+        srv_line += f"（磁盘余 {srv.get('disk_root', {}).get('free_gb', '?')} GB）"
+        if not srv.get("pc_online"):
+            return f"{srv_line}\n电脑端：当前不在线或处于睡眠状态"
+        drives = " ".join(f"{x['drive']}{x['free_gb']}G" for x in pc.get("disks", []))
+        return (
+            f"{srv_line}\n"
+            f"电脑端：在线 ✅\n"
+            f"CPU：{pc.get('cpu_percent')}% | 内存已用：{pc.get('memory', {}).get('used_percent')}%\n"
+            f"显卡：{pc.get('gpu')}\n"
+            f"磁盘余量：{drives}"
+        )
+
+    if clean in _FAST_HEALTH_PHRASES:
+        data = await _tool_get_health({"days": 2})
+        return _format_health_quick(data)
+
+    if clean in _FAST_LOG_PHRASES:
+        audit = await _call_pc_local_gateway("GET", "/api/v1/audit/recent", params={"limit": 5})
+        items = audit.get("items") or []
+        if not items:
+            return f"暂无电脑端审计记录或电脑不在线（{audit.get('detail', '无')}）。"
+        lines = [f"- [{x['created_at'][11:19]}][{x['level']}/{x['status']}] {x['summary']}" for x in items]
+        return "最近 5 条电脑操作日志：\n" + "\n".join(lines)
+
+    if clean in _FAST_JOBS_PHRASES:
+        jobs = hub_store.list_scheduled_jobs(user_id, include_disabled=True)
+        if not jobs:
+            return "当前暂无定时任务。可以直接发「10分钟后提醒我喝水」或「每天9点半发我睡眠报告」。"
+        lines = [
+            f"- {j['id']} [{'启用' if j['enabled'] else '停用'}|{j['schedule_type']}|{j['action_type']}] {j['title']} -> 下次: {j['next_run_at']}"
+            for j in jobs[:15]
+        ]
+        return "定时任务列表（0 Token）：\n" + "\n".join(lines)
+
+    m_job = _JOB_CTRL_RE.match(clean)
+    if m_job:
+        verb, jid = m_job.group(1), m_job.group(2)
+        mode = "delete" if verb in {"取消任务", "删除任务"} else ("pause" if verb == "暂停任务" else "resume")
+        res = hub_store.update_scheduled_job(user_id, jid, mode=mode)
+        if not res.get("ok"):
+            return f"操作失败：{res.get('reason')}"
+        return f"已{verb[:2]}任务 {res['id']}（{res['title']}）。"
+
+    m_cd = _COUNTDOWN_RE.match(clean)
+    if m_cd:
+        num = float(m_cd.group(1))
+        unit = m_cd.group(2)
+        msg = m_cd.group(3).strip()
+        mult = 1.0 if unit.startswith("秒") else (60.0 if unit.startswith("分") else 3600.0)
+        job = hub_store.add_scheduled_job(
+            user_id=user_id,
+            title=msg[:40],
+            schedule_type="once",
+            action_type="reminder",
+            payload=msg,
+            delay_seconds=num * mult,
+        )
+        return f"已设好倒计时提醒（0 Token）：{job['id']}\n内容：{msg}\n触发时间：{job['next_run_at']}"
+
+    if clean in _FAST_MEMORY_PHRASES:
+        mems = hub_store.list_memories(user_id)
+        if not mems:
+            return "长期记忆本暂无条目。发「记住 我习惯用 VS Code」即可存入。"
+        lines = [f"#{m['id']} [{m['category']}] {m['content']}" for m in mems[:20]]
+        return f"长期个人记忆本（共 {len(mems)} 条）：\n" + "\n".join(lines)
+
+    m_mem_del = _MEM_DEL_RE.match(clean)
+    if m_mem_del and not clean.endswith(("?", "？")):
+        arg = m_mem_del.group(1).strip()
+        res = hub_store.delete_memory(user_id, mem_id=int(arg) if arg.isdigit() else None, keyword=None if arg.isdigit() else arg)
+        return f"已清理 {res.get('deleted', 0)} 条长期记忆。"
+
+    m_mem_add = _MEM_ADD_RE.match(clean)
+    if m_mem_add and not clean.endswith(("?", "？", "吗", "呢")) and "并且" not in clean and "顺便" not in clean:
+        item = hub_store.add_memory(user_id, m_mem_add.group(1).strip())
+        return f"已记住并写入长期记忆本（0 Token）：#{item['id']} {item['content']}"
+
+    if clean in _FAST_TODO_PHRASES:
+        todos = hub_store.list_todos(user_id, include_done=False)
+        if not todos:
+            return "当前没有未完成待办。发「添加待办 xxx」即可新增（0 Token）。"
+        lines = [f"#{t['id']} {t['content']}" + (f" ({t['due_hint']})" if t['due_hint'] else "") for t in todos]
+        return f"未完成待办（{len(todos)} 项，0 Token）：\n" + "\n".join(lines)
+
+    m_todo_add = _TODO_ADD_RE.match(clean)
+    if m_todo_add:
+        t = hub_store.add_todo(user_id, m_todo_add.group(1).strip())
+        return f"已添待办（0 Token）：#{t['id']} {t['content']}\n完成后发「完成待办 {t['id']}」即可。"
+
+    m_todo_done = _TODO_DONE_RE.match(clean)
+    if m_todo_done:
+        arg = m_todo_done.group(1).strip()
+        res = hub_store.complete_todo(user_id, todo_id=int(arg) if arg.isdigit() else None, keyword=None if arg.isdigit() else arg)
+        if res.get("completed"):
+            return f"待办 #{res['todo_id']} 已标为完成（0 Token）！"
+        return "未找到匹配的未完成待办。"
+
+    if clean in _FAST_EXPENSE_PERIODS:
+        s = hub_store.get_expense_summary(user_id, period=_FAST_EXPENSE_PERIODS[clean])
+        cats = " | ".join(f"{k} ¥{v:.2f}" for k, v in s["by_category"].items()) or "暂无分类明细"
+        rec = "\n".join(f"- #{x['id']} [{x['category']}] ¥{x['amount']:.2f} {x['note']}" for x in s["recent"][:5])
+        return f"{s['label']}账单（0 Token，{s['count']} 笔，合计 ¥{s['total']:.2f}）\n分类：{cats}" + (f"\n最近记录：\n{rec}" if rec else "")
+
+    m_exp1 = _EXP_NUM_FIRST_RE.match(clean)
+    m_exp2 = _EXP_NOTE_FIRST_RE.match(clean)
+    if m_exp1 or m_exp2:
+        amt = float(m_exp1.group(1) if m_exp1 else m_exp2.group(2))
+        note = (m_exp1.group(2) if m_exp1 else m_exp2.group(1)).strip()
+        e = hub_store.add_expense(user_id, amt, note)
+        month_s = hub_store.get_expense_summary(user_id, "month")
+        return f"已记账（0 Token）：#{e['id']} [{e['category']}] ¥{e['amount']:.2f} {e['note']}\n本月累计：¥{month_s['total']:.2f}（{month_s['count']} 笔）"
+
+    memo_text = extract_fast_memo_text(clean)
+    if memo_text:
+        res = await _tool_create_memo({"content": memo_text, "visibility": "public"})
+        if res.get("id") or res.get("memo"):
+            memo_obj = res.get("memo") if isinstance(res.get("memo"), dict) else res
+            tags = " ".join(f"#{t}" for t in (memo_obj.get("tags") or []))
+            return f"已存入博客随手记（0 Token 极速模式）！\nID: {memo_obj.get('id', res.get('id'))} {tags}\n内容：{memo_text[:120]}\n主页 /memos/ 已同步，Muse 随时可整理。"
+        return f"写入随手记失败：{res}"
+
+    return None
+
+
+# -------------------- 模式 B：DeepSeek Function Calling 自然语言助理 --------------------
+
+
+async def _run_deepseek_agent(user_id: str, text: str) -> str:
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
+    model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+    if not api_key:
+        return "尚未配置 DEEPSEEK_API_KEY，暂时只能使用「状态 / 睡眠 / 健康 / 随手记 内容 / 日志 / 帮助」零费用快捷指令。"
+
+    # 30分钟滑动窗口、最多6条历史；system 完全静态不变以命中 DeepSeek 前缀缓存
+    ctx_token = _CURRENT_USER_ID.set(user_id)
+    history = _load_recent_history(user_id, limit=6, max_age_seconds=1800)
+    now_str = datetime.now(timezone.utc).astimezone(hub_store.TZ_SH).strftime("%Y-%m-%d %H:%M")
+    mem_summary = hub_store.get_compact_memory_summary(user_id, max_chars=450)
+    tail_meta = f"[北京时间 {now_str}]"
+    if mem_summary:
+        tail_meta = f"[长期记忆: {mem_summary}]\n{tail_meta}"
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        *history,
+        {"role": "user", "content": f"{text}\n{tail_meta}"},
+    ]
+
+    final_reply = ""
+    total_hit = 0
+    total_miss = 0
+    total_out = 0
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            for _ in range(6):
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "tools": TOOLS_SCHEMA,
+                        "tool_choice": "auto",
+                        "temperature": 0.3,
+                        "max_tokens": 800,
+                    },
+                )
+                if resp.status_code != 200:
+                    return f"DeepSeek 接口返回异常 (HTTP {resp.status_code}): {resp.text[:200]}"
+
+                data = resp.json()
+                usage = data.get("usage") or {}
+                total_hit += int(usage.get("prompt_cache_hit_tokens", 0))
+                total_miss += int(usage.get("prompt_cache_miss_tokens", 0))
+                total_out += int(usage.get("completion_tokens", 0))
+
+                choice = data["choices"][0]
+                msg = choice["message"]
+                tool_calls = msg.get("tool_calls") or []
+
+                if not tool_calls:
+                    final_reply = (msg.get("content") or "").strip() or "处理完成。"
+                    break
+
+                messages.append(msg)
+                for tc in tool_calls:
+                    fn_name = tc["function"]["name"]
+                    try:
+                        fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                    except Exception:
+                        fn_args = {}
+                    handler = TOOL_HANDLERS.get(fn_name)
+                    if handler:
+                        try:
+                            tool_res = await handler(fn_args)
+                        except Exception as exc:
+                            tool_res = {"status": "error", "detail": str(exc)}
+                    else:
+                        tool_res = {"status": "error", "detail": f"未知工具: {fn_name}"}
+
+                    serialized = json.dumps(tool_res, ensure_ascii=False)
+                    if len(serialized) > 4000:
+                        serialized = serialized[:4000] + '... [已截断]"}'
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": serialized,
+                        }
+                    )
+    finally:
+        _CURRENT_USER_ID.reset(ctx_token)
+
+    logger.info(
+        "DeepSeek usage user=%s cache_hit=%d cache_miss=%d completion=%d",
+        user_id,
+        total_hit,
+        total_miss,
+        total_out,
+    )
+
+    if not final_reply:
+        final_reply = "本次操作步骤较多，已完成前置调用但未生成最终总结，请回复「日志」或追问查看进度。"
+
+    _append_history(user_id, "user", text)
+    _append_history(user_id, "assistant", final_reply)
+    return final_reply
+
+
+async def _process_user_message(user_id: str, text: str) -> None:
+    try:
+        fast_reply = await _try_fast_command(user_id, text)
+        if fast_reply is not None:
+            await asyncio.to_thread(send_wechat_notification, "", fast_reply, user_id)
+            return
+
+        ai_reply = await _run_deepseek_agent(user_id, text)
+        await asyncio.to_thread(send_wechat_notification, "", ai_reply, user_id)
+    except Exception as exc:
+        logger.exception("Error processing WeCom message from %s", user_id)
+        try:
+            await asyncio.to_thread(send_wechat_notification, "微信助理处理异常", str(exc)[:400], user_id)
+        except Exception:
+            pass
+
+
+async def _run_local_ocr(img_bytes: bytes) -> str:
+    MEDIA_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_file = MEDIA_TMP_DIR / f"ocr_{uuid.uuid4().hex}.img"
+    try:
+        tmp_file.write_bytes(img_bytes)
+        proc = await asyncio.create_subprocess_exec(
+            "tesseract",
+            str(tmp_file),
+            "stdout",
+            "-l",
+            "chi_sim+eng",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+        return out_b.decode("utf-8", errors="replace").strip()
+    finally:
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def _call_vision_api_optional(img_bytes: bytes, mime_type: str) -> str:
+    v_key = os.getenv("VISION_API_KEY", "").strip()
+    v_base = os.getenv("VISION_API_BASE", "").strip().rstrip("/")
+    v_model = os.getenv("VISION_MODEL", "").strip()
+    if not (v_key and v_base and v_model):
+        return ""
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    data_url = f"data:{mime_type or 'image/jpeg'};base64,{b64}"
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            f"{v_base}/chat/completions",
+            headers={"Authorization": f"Bearer {v_key}", "Content-Type": "application/json"},
+            json={
+                "model": v_model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "请用精简中文总结这张图片里的关键文字、报错或内容，以便个人助手继续处理。"},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                ],
+                "max_tokens": 500,
+            },
+        )
+    if resp.status_code != 200:
+        return ""
+    return ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+
+
+async def _process_image_message(user_id: str, media_id: str) -> None:
+    try:
+        img_bytes, _fname, ctype = await asyncio.to_thread(download_wecom_media, media_id)
+        vision_text = ""
+        try:
+            vision_text = await _call_vision_api_optional(img_bytes, ctype)
+        except Exception:
+            vision_text = ""
+
+        if vision_text:
+            prompt = f"用户发来一张图片，视觉模型识别描述如下：\n{vision_text[:2500]}\n请结合图片内容帮用户总结要点、解答问题或按需记账/记待办/记随手记。"
+            ai_reply = await _run_deepseek_agent(user_id, prompt)
+            await asyncio.to_thread(send_wechat_notification, "", ai_reply, user_id)
+            return
+
+        ocr_text = await _run_local_ocr(img_bytes)
+        cleaned = re.sub(r"\s+", " ", ocr_text).strip()
+        if len(cleaned) < 3:
+            await asyncio.to_thread(
+                send_wechat_notification,
+                "",
+                "收到图片，但本地 OCR 未提取到清晰文字（如需纯画面看图理解，后续可在网关配置 VISION_API_KEY）。你可以直接发文字告诉我怎么处理。",
+                user_id,
+            )
+            return
+
+        prompt = f"用户发送了一张图片，服务器本地 OCR 提取到的文字如下：\n{ocr_text[:2500]}\n请根据提取到的文字帮用户总结关键信息、解答报错或按内容给出建议（暂不要擅自写入网站，除非文字中明确像待办/报错需要回复给用户确认）。"
+        ai_reply = await _run_deepseek_agent(user_id, prompt)
+        await asyncio.to_thread(send_wechat_notification, "", f"【图片 OCR 提取】\n{ocr_text[:180]}\n\n{ai_reply}", user_id)
+    except Exception as exc:
+        logger.exception("Image processing failed")
+        await asyncio.to_thread(send_wechat_notification, "图片解析异常", str(exc)[:300], user_id)
+
+
+async def _process_voice_fallback(user_id: str, media_id: str) -> None:
+    asr_key = os.getenv("ASR_API_KEY", "").strip()
+    asr_base = os.getenv("ASR_API_BASE", "https://api.openai.com/v1").strip().rstrip("/")
+    asr_model = os.getenv("ASR_MODEL", "whisper-1").strip() or "whisper-1"
+    if asr_key and media_id:
+        try:
+            audio_bytes, fname, _ctype = await asyncio.to_thread(download_wecom_media, media_id)
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                r = await client.post(
+                    f"{asr_base}/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {asr_key}"},
+                    data={"model": asr_model},
+                    files={"file": (fname or "voice.amr", audio_bytes, "audio/amr")},
+                )
+            if r.status_code == 200:
+                text = (r.json().get("text") or "").strip()
+                if text:
+                    await _process_user_message(user_id, text)
+                    return
+        except Exception as exc:
+            logger.warning("Optional ASR failed: %s", exc)
+
+    await asyncio.to_thread(
+        send_wechat_notification,
+        "",
+        "收到语音条，但企业微信未转出文字且未配置外部 ASR，麻烦发文字或先确认企业微信开启语音自动转文字。",
+        user_id,
+    )
+
+
+async def _execute_due_job(job: dict[str, Any]) -> None:
+    uid = job["user_id"]
+    atype = job["action_type"]
+    title = job["title"]
+    payload = job["payload"]
+    try:
+        if atype == "reminder":
+            await asyncio.to_thread(send_wechat_notification, f"⏰ 定时提醒｜{title}", payload, uid)
+        elif atype == "fast_cmd":
+            cmd_text = payload if payload in (_FAST_STATUS_PHRASES | _FAST_HEALTH_PHRASES | _FAST_LOG_PHRASES) else "状态"
+            reply = await _try_fast_command(uid, cmd_text)
+            await asyncio.to_thread(send_wechat_notification, f"⏰ 定时巡检｜{title}", reply or "已执行", uid)
+        elif atype == "ai_prompt":
+            ai_reply = await _run_deepseek_agent(uid, payload)
+            await asyncio.to_thread(send_wechat_notification, f"⏰ 定时 AI 任务｜{title}", ai_reply, uid)
+    except Exception as exc:
+        logger.exception("Scheduled job %s failed: %s", job.get("id"), exc)
+
+
+async def scheduler_loop(stop_event: asyncio.Event) -> None:
+    hub_store.init_hub_db()
+    while not stop_event.is_set():
+        try:
+            due = await asyncio.to_thread(hub_store.claim_due_jobs)
+            for job in due:
+                asyncio.create_task(_execute_due_job(job))
+        except Exception:
+            logger.exception("scheduler_loop tick failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def health_guardian_loop(stop_event: asyncio.Event) -> None:
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=25.0)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    while not stop_event.is_set():
+        try:
+            srv = await _call_pc_local_gateway("GET", "/api/v1/server/status")
+            svcs = srv.get("services") or {}
+            bad = [k for k, v in svcs.items() if v != "active"]
+            if bad:
+                key = "srv_down:" + ",".join(sorted(bad))
+                if hub_store.should_send_alert(key, cooldown_seconds=21600):
+                    await asyncio.to_thread(
+                        send_wechat_notification,
+                        "⚠️ 阿里云服务异常告警",
+                        f"检测到以下守护服务未处于 active 状态：{', '.join(bad)}\n建议回复「状态」或登录服务器排查。",
+                    )
+                    hub_store.mark_alert_sent(key, ",".join(bad))
+            else:
+                # 全部恢复时重置常见告警窗口
+                pass
+
+            disk = srv.get("disk_root") or {}
+            used_pct = float(disk.get("used_percent") or 0)
+            if used_pct >= 88.0:
+                if hub_store.should_send_alert("disk_high", cooldown_seconds=21600):
+                    await asyncio.to_thread(
+                        send_wechat_notification,
+                        "⚠️ 阿里云磁盘空间告警",
+                        f"系统根分区已用 {used_pct}%（剩余 {disk.get('free_gb', '?')} GB），建议及时清理日志或无用镜像。",
+                    )
+                    hub_store.mark_alert_sent("disk_high", f"{used_pct}%")
+            else:
+                hub_store.clear_alert_throttle("disk_high")
+
+            mem_info = srv.get("memory_mb") or {}
+            avail_mb = float(mem_info.get("available") or 9999)
+            if avail_mb < 120.0:
+                if hub_store.should_send_alert("ram_low", cooldown_seconds=21600):
+                    await asyncio.to_thread(
+                        send_wechat_notification,
+                        "⚠️ 阿里云内存吃紧告警",
+                        f"当前可用内存仅剩 {avail_mb:.0f} MB，请检查高占用进程。",
+                    )
+                    hub_store.mark_alert_sent("ram_low", f"{avail_mb}MB")
+            else:
+                hub_store.clear_alert_throttle("ram_low")
+
+            # 每日 11:00 后巡检最近两天是否完全没有三星健康数据
+            now_dt = hub_store.now_sh()
+            if now_dt.hour >= 11:
+                h_data = await _tool_get_health({"days": 2})
+                days_list = h_data.get("days") or h_data.get("summaries") or []
+                dates = {d.get("date") for d in days_list if isinstance(d, dict)}
+                today_s = now_dt.strftime("%Y-%m-%d")
+                yest_s = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+                if not ({today_s, yest_s} & dates) and h_data.get("status") != "error":
+                    if hub_store.should_send_alert("shealth_stale", cooldown_seconds=43200):
+                        await asyncio.to_thread(
+                            send_wechat_notification,
+                            "⌚ 三星健康同步提醒",
+                            "今天已过 11:00，最近 2 天暂未检测到三星健康同步记录，可以检查手机端同步 App 是否保活正常。",
+                        )
+                        hub_store.mark_alert_sent("shealth_stale", today_s)
+                elif dates:
+                    hub_store.clear_alert_throttle("shealth_stale")
+        except Exception:
+            logger.exception("health_guardian_loop tick failed")
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1800.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+def handle_wecom_post(msg_signature: str, timestamp: str, nonce: str, raw_xml: str) -> str:
+    """校验解密后立刻在后台异步处理，保证 20ms 内应答腾讯。"""
+    fields = decrypt_wecom_xml(msg_signature, timestamp, nonce, raw_xml)
+    msg_type = fields.get("MsgType", "").lower()
+    from_user = fields.get("FromUserName", "")
+    msg_id = fields.get("MsgId", "")
+
+    if not _mark_msg_seen_if_new(msg_id):
+        logger.info("Duplicate MsgId %s ignored", msg_id)
+        return "success"
+
+    text = ""
+    if msg_type == "text":
+        text = fields.get("Content", "").strip()
+    elif msg_type == "voice":
+        text = fields.get("Recognition", "").strip()
+        if not text and from_user:
+            asyncio.create_task(_process_voice_fallback(from_user, fields.get("MediaId", "").strip()))
+            return "success"
+    elif msg_type == "image":
+        media_id = fields.get("MediaId", "").strip()
+        if media_id and from_user:
+            asyncio.create_task(_process_image_message(from_user, media_id))
+        return "success"
+    elif msg_type == "event":
+        return "success"
+    else:
+        return "success"
+
+    if text and from_user:
+        asyncio.create_task(_process_user_message(from_user, text))
+    return "success"

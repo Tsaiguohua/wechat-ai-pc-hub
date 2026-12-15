@@ -1,0 +1,18 @@
+[Unit]
+Description=WeChat AI & PC Gateway Service (FastAPI + Scheduler + OCR)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shealth
+Group=shealth
+WorkingDirectory=/opt/muse-pc-gateway
+Environment=GATEWAY_ENV_FILE=/etc/muse-pc-gateway/.env
+ExecStart=/opt/muse-pc-gateway/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8003
+Restart=always
+RestartSec=3
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
