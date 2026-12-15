@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -56,7 +57,7 @@ HELP_TEXT = """【0费用秒回（不花余额）】
 - "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
 - "截个屏看看我电脑当前弹窗报什么错"
 - "深度 帮我分析下这段代码漏洞"（单次切 V4-Pro 深度思考）
-- 直接发图片或转发 PDF/Word/TXT：自动识图/解析重点并可存回电脑
+- 直接发语音条 / 图片或转发 PDF/Word/TXT：自动转文字、识图或存入电脑
 （改 C盘/读密钥/高危命令会自动拦截索要 6位动态码）"""
 
 # 静态不变的系统提示词（确保命中 DeepSeek 前缀缓存，切勿拼入动态时间或用户记忆）
@@ -611,6 +612,9 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
 
     if low in {"帮助", "help", "?", "？", "指令"}:
         return HELP_TEXT
+
+    # 语音识别常带句末句号/感叹号，剥离后便于直接触发 0-Token（保留问号防误吞疑问句）
+    clean = re.sub(r"[。！!，,；;]+$", "", clean).strip()
 
     if clean in {"重置对话", "清空记忆", "新对话", "clear", "reset"}:
         _clear_history(user_id)
@@ -1202,34 +1206,119 @@ async def _process_image_message(user_id: str, media_id: str) -> None:
         await asyncio.to_thread(send_wechat_notification, "图片解析异常", str(exc)[:300], user_id)
 
 
+def _resolve_ffmpeg_exe() -> str:
+    sys_bin = shutil.which("ffmpeg")
+    if sys_bin:
+        return sys_bin
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return ""
+
+
+async def _transcode_audio_to_wav(audio_bytes: bytes, orig_filename: str) -> tuple[bytes, str, str]:
+    """将企业微信 .amr 等语音流转码为 16kHz 单声道 WAV，提高 ASR 兼容性。"""
+    ext = Path(orig_filename or "voice.amr").suffix.lower() or ".amr"
+    if ext == ".wav":
+        return audio_bytes, orig_filename or "voice.wav", "audio/wav"
+
+    ffmpeg_exe = _resolve_ffmpeg_exe()
+    if not ffmpeg_exe:
+        return audio_bytes, orig_filename or f"voice{ext}", "audio/amr"
+
+    MEDIA_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    uid_hex = uuid.uuid4().hex
+    in_path = MEDIA_TMP_DIR / f"asr_{uid_hex}{ext}"
+    out_path = MEDIA_TMP_DIR / f"asr_{uid_hex}.wav"
+    try:
+        in_path.write_bytes(audio_bytes)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(in_path),
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-f",
+            "wav",
+            str(out_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 44:
+            return out_path.read_bytes(), f"{Path(orig_filename or 'voice').stem}.wav", "audio/wav"
+        logger.warning("ffmpeg transcode failed rc=%s: %s", proc.returncode, stderr_b.decode("utf-8", "replace")[:200])
+    except Exception as exc:
+        logger.warning("Audio transcode exception: %s", exc)
+    finally:
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+
+    return audio_bytes, orig_filename or f"voice{ext}", "audio/amr"
+
+
 async def _process_voice_fallback(user_id: str, media_id: str) -> None:
     asr_key = os.getenv("ASR_API_KEY", "").strip()
-    asr_base = os.getenv("ASR_API_BASE", "https://api.openai.com/v1").strip().rstrip("/")
-    asr_model = os.getenv("ASR_MODEL", "whisper-1").strip() or "whisper-1"
-    if asr_key and media_id:
-        try:
-            audio_bytes, fname, _ctype = await asyncio.to_thread(download_wecom_media, media_id)
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                r = await client.post(
-                    f"{asr_base}/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {asr_key}"},
-                    data={"model": asr_model},
-                    files={"file": (fname or "voice.amr", audio_bytes, "audio/amr")},
-                )
-            if r.status_code == 200:
-                text = (r.json().get("text") or "").strip()
-                if text:
-                    await _process_user_message(user_id, text)
-                    return
-        except Exception as exc:
-            logger.warning("Optional ASR failed: %s", exc)
+    asr_base = os.getenv("ASR_API_BASE", "https://api.siliconflow.cn/v1").strip().rstrip("/")
+    asr_model = os.getenv("ASR_MODEL", "FunAudioLLM/SenseVoiceSmall").strip() or "FunAudioLLM/SenseVoiceSmall"
+    if not (asr_key and media_id):
+        await asyncio.to_thread(
+            send_wechat_notification,
+            "",
+            "收到语音条，但网关尚未配置 ASR_API_KEY，暂无法自动识别；你可按住说话上滑先「转文字」后发送。",
+            user_id,
+            False,
+        )
+        return
 
-    await asyncio.to_thread(
-        send_wechat_notification,
-        "",
-        "收到语音条，但企业微信未转出文字且未配置外部 ASR，麻烦发文字或先确认企业微信开启语音自动转文字。",
-        user_id,
-    )
+    try:
+        audio_bytes, fname, _ctype = await asyncio.to_thread(download_wecom_media, media_id)
+        wav_bytes, up_name, up_mime = await _transcode_audio_to_wav(audio_bytes, fname or "voice.amr")
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            r = await client.post(
+                f"{asr_base}/audio/transcriptions",
+                headers={"Authorization": f"Bearer {asr_key}"},
+                data={"model": asr_model},
+                files={"file": (up_name, wav_bytes, up_mime)},
+            )
+        if r.status_code != 200:
+            logger.warning("ASR HTTP %s: %s", r.status_code, r.text[:200])
+            await asyncio.to_thread(
+                send_wechat_notification,
+                "语音识别异常",
+                f"ASR 服务返回 HTTP {r.status_code}，请稍后再试或直接发送文字。",
+                user_id,
+                False,
+            )
+            return
+
+        text = (r.json().get("text") or "").strip()
+        if not text:
+            await asyncio.to_thread(
+                send_wechat_notification,
+                "",
+                "收到语音条，但未识别出有效说话内容，请靠近麦克风重试或发送文字。",
+                user_id,
+                False,
+            )
+            return
+
+        await asyncio.to_thread(send_wechat_notification, "", f"🎙️ 语音识别：「{text}」", user_id, False)
+        await _process_user_message(user_id, text)
+    except Exception as exc:
+        logger.warning("Optional ASR failed: %s", exc)
+        await asyncio.to_thread(
+            send_wechat_notification,
+            "语音处理异常",
+            f"{str(exc)[:200]}",
+            user_id,
+            False,
+        )
 
 
 async def _execute_due_job(job: dict[str, Any]) -> None:
