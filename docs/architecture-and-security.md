@@ -3,8 +3,8 @@
 ## 1. 全链路数据流架构
 
 ```text
-个人微信 (微信插件 / 官方 ClawBot iLink 长轮询)
-    ↕ HTTPS (WXBizMsgCrypt AES-256-CBC 或 iLink Bearer Token)
+个人微信 (企微微信插件单窗口全能直连)
+    ↕ HTTPS (WXBizMsgCrypt AES-256-CBC 加解密 + 微信排版美化)
 阿里云网关 (:8003 FastAPI + DeepSeek-V4.1-Flash/Pro + 32工具 + PDF/Word解析 + Vision/OCR)
 Tailscale WireGuard 点对点加密隧道 (100.64.x.x:8765)
     ↕ IP 白名单 + X-Agent-Secret 鉴权 + L1/L2/L3 策略引擎

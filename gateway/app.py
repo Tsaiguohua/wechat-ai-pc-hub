@@ -22,14 +22,12 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 import hub_store
-import ilink_channel
 from wechat_notifier import send_wechat_file, send_wechat_notification
 from wecom_bot import (
     _call_vision_api_optional,
     handle_wecom_post,
     health_guardian_loop,
     init_bot_db,
-    process_incoming_text,
     scheduler_loop,
 )
 
@@ -45,12 +43,11 @@ async def _lifespan(_app: FastAPI):
     stop_event = asyncio.Event()
     sched_task = asyncio.create_task(scheduler_loop(stop_event))
     guard_task = asyncio.create_task(health_guardian_loop(stop_event))
-    ilink_task = asyncio.create_task(ilink_channel.ilink_poll_loop(stop_event, process_incoming_text))
     try:
         yield
     finally:
         stop_event.set()
-        for t in (sched_task, guard_task, ilink_task):
+        for t in (sched_task, guard_task):
             t.cancel()
             try:
                 await t
@@ -467,20 +464,6 @@ async def pc_lock():
 @app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_gateway_key)], summary="将微信接收或外部文件安全存入 Windows D:\\Inbox")
 async def files_upload_inbox(req: UploadInboxRequest):
     return await _forward_to_pc("POST", "/api/v1/files/upload_inbox", payload=req.model_dump(), timeout=90.0)
-
-
-@app.get("/api/v1/ilink/status", dependencies=[Depends(verify_gateway_key)], summary="查看个人微信 ClawBot (iLink 通道) 绑定与长轮询状态")
-def ilink_status():
-    return ilink_channel.get_status()
-
-
-@app.post("/api/v1/ilink/login/start", dependencies=[Depends(verify_gateway_key)], summary="发起个人微信 ClawBot 扫码登录绑定（后台自动轮询 180 秒保存凭证）")
-async def ilink_login_start():
-    data = await ilink_channel.start_qr_login()
-    qr = data.get("qrcode", "")
-    if qr:
-        asyncio.create_task(ilink_channel.wait_and_bind_qr(qr, timeout_sec=180))
-    return {"status": "waiting_scan", **data}
 
 
 @app.post("/api/v1/commands/run", dependencies=[Depends(verify_gateway_key)], summary="在电脑执行脚本/测试命令并自动记日志（D盘常规免验；高危/C盘写需TOTP）")

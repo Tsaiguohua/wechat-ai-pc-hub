@@ -32,10 +32,10 @@
 - **极简记账**：`花了 35 咖啡`、`记账 28 午饭`、`今日账单`、`本周账单`、`本月账单`（内置关键词自动分类餐饮/交通/数码/学习/日用/娱乐）
 - **随手记**：`帮我随手记一下 今天修了某某Bug`（同步写个人知识库/Memos API）
 
-### 2. DeepSeek-V4.1-Flash（32 工具 + 92.8% 缓存）+ 按需 V4-Pro + ClawBot 双通道
+### 2. DeepSeek-V4.1-Flash（32 工具 + 92.8% 缓存）+ 按需 V4-Pro 双档 + 微信清爽排版
 - 聊天对话、复杂指令、联网搜索（Tavily + Bing fallback，带防 SSRF 拦截）、读写整理电脑文件、实时桌面截屏与一键锁屏等默认走 **`deepseek-chat`（官方路由至 DeepSeek-V4.1-Flash 非思考档）** 调度 32 个压缩工具，兼顾响应速度与极低费用。
 - 遇到高难逻辑、代码疑难排查或长文章精修时，只要消息以 **`深度 ...`** 或 **`pro ...`** 开头，网关自动把**该轮对话**切到 **`deepseek-v4-pro`** 深度思考模型，答完自动切回 Flash。
-- **双通道并行**：除稳定的企微自建应用外，网关已内置兼容个人微信官方 **ClawBot（iLink 智联协议 `ilinkai.weixin.qq.com`）** 长轮询通道，调用 `/api/v1/ilink/login/start` 扫码后即可同时获得“对方正在输入…”状态提示与更清爽的微信气泡排版。
+- **微信原生友好排版**：`wechat_notifier` 内置 Markdown 转手机排版引擎，自动将 `###`/`**`/代码块转为 `▌ 标题`、`「重点」` 和框线代码块，同一个个人微信窗口即可获得干净舒适的阅读体验。
 - **静态 System Prompt + 尾部注入长期记忆与时间**，实测第 2 轮对话**前缀缓存命中率约 92.8%**（缓存命中输入低至 `0.02~0.04 元/百万 Token`）。
 
 ### 3. 五大高阶助理能力
@@ -66,13 +66,12 @@ wechat-ai-pc-hub/
 │   ├── requirements.txt
 │   └── tests/test_policy_and_api.py # 完整策略、截屏、锁屏与回滚单测 (8 passed)
 ├── gateway/                         # 运行在阿里云 Ubuntu 服务器的公网网关 (:8003)
-│   ├── app.py                       # FastAPI 网关入口 + 企微回调 + 截屏/文件双向转发 + ClawBot 登录接口
+│   ├── app.py                       # FastAPI 网关入口 + 企微回调 + 截屏/文件双向转发
 │   ├── wecom_bot.py                 # 0-Token 指令引擎 + DeepSeek 32 工具 + OCR/视觉 + 守护协程
 │   ├── file_parser.py               # PDF / Word(.docx) / TXT 正文解析与 24h 收件箱缓存
-│   ├── ilink_channel.py             # 个人微信官方 ClawBot (iLink) 长轮询、正在输入与排版适配器
 │   ├── hub_store.py                 # 定时任务 / 长期记忆 / 待办 / 记账 / 告警节流 SQLite 存储
 │   ├── web_tools.py                 # 联网搜索 (Tavily / Bing) + 防 SSRF 网页正文提取
-│   ├── wechat_notifier.py           # 企业微信 UTF-8 智能分段推送 + 图片/文件素材上传下载
+│   ├── wechat_notifier.py           # 企业微信手机排版美化 + UTF-8 分段推送 + 素材收发
 │   ├── install-ubuntu.sh            # Ubuntu 一键部署脚本
 │   ├── systemd/muse-pc-gateway.service.example
 │   ├── .env.example

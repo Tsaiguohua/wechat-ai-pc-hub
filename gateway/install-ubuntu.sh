@@ -20,7 +20,7 @@ fi
 
 echo "==> [2/6] 复制代码并创建 Python 虚拟环境..."
 mkdir -p "$APP_DIR" "$ENV_DIR" "$DATA_DIR/media" "$DATA_DIR/inbox_cache"
-cp -f app.py wecom_bot.py hub_store.py file_parser.py ilink_channel.py web_tools.py wechat_notifier.py requirements.txt "$APP_DIR/"
+cp -f app.py wecom_bot.py hub_store.py file_parser.py web_tools.py wechat_notifier.py requirements.txt "$APP_DIR/"
 
 if [ ! -d "$APP_DIR/.venv" ]; then
   python3 -m venv --system-site-packages "$APP_DIR/.venv"

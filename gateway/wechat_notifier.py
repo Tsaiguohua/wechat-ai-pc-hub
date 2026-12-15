@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 
@@ -75,14 +76,62 @@ def _split_utf8_chunks(text: str, max_bytes: int = 1900) -> list[str]:
     return chunks or [text[:500]]
 
 
-def send_wechat_notification(title: str, content: str, to_user: str | None = None) -> dict[str, Any]:
+def format_wechat_pretty(text: str) -> str:
+    """将 Markdown 文本整理成微信手机端干净易读的层级排版（清除刺眼 ** 与 #）。"""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    out: list[str] = []
+    in_code = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if not in_code:
+                lang = stripped[3:].strip()
+                out.append(f"┌── {lang or '代码'} ──")
+                in_code = True
+            else:
+                out.append("└────────")
+                in_code = False
+            continue
+
+        if in_code:
+            out.append(f"│ {line}")
+            continue
+
+        m_h = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m_h:
+            title = re.sub(r"\*\*(.+?)\*\*", r"\1", m_h.group(2)).strip()
+            out.append(f"\n▌ {title}")
+            continue
+
+        cleaned = re.sub(r"\*\*(.+?)\*\*", r"「\1」", line)
+        cleaned = re.sub(r"^(\s*)[-*]\s+", r"\1• ", cleaned)
+        cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+        out.append(cleaned)
+
+    if in_code:
+        out.append("└────────")
+    res = "\n".join(out).strip()
+    res = re.sub(r"\n{3,}", "\n\n", res)
+    return res
+
+
+def send_wechat_notification(
+    title: str,
+    content: str,
+    to_user: str | None = None,
+    prettify: bool = True,
+) -> dict[str, Any]:
     corp_id = os.getenv("WECOM_CORP_ID", "").strip()
     agent_id = os.getenv("WECOM_AGENT_ID", "").strip()
     agent_secret = os.getenv("WECOM_AGENT_SECRET", "").strip()
     default_user = os.getenv("WECOM_TO_USER", "@all").strip() or "@all"
     target_user = (to_user or default_user).strip()
 
-    text_body = f"【{title.strip()}】\n{content.strip()}" if title.strip() else content.strip()
+    raw_content = format_wechat_pretty(content) if prettify else content.strip()
+    text_body = f"【{title.strip()}】\n{raw_content}" if title.strip() else raw_content
     chunks = _split_utf8_chunks(text_body, max_bytes=1900)
 
     if corp_id and agent_id and agent_secret:
