@@ -776,7 +776,36 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
 _PRO_MODE_RE = re.compile(r"^(?:深度思考|深度|pro)(?:\s*[:：,，]\s*|\s+)(.+)$", re.I | re.S)
 
 
-async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) -> str:
+def _tool_progress_label(fn_name: str) -> str:
+    if fn_name in {"web_search", "fetch_webpage"}:
+        return "🔍 正在联网检索资料…"
+    if fn_name.startswith("pc_"):
+        return "💻 正在连接 Windows 电脑执行操作…"
+    if fn_name in {
+        "search_knowledge_base",
+        "read_kb_page",
+        "list_memos",
+        "create_memo",
+        "archive_memos",
+        "list_blog_articles",
+        "publish_blog_article",
+    }:
+        return "📚 正在检索/整理博客知识库…"
+    if fn_name == "get_health_summary":
+        return "⌚ 正在读取三星健康数据…"
+    if fn_name == "get_server_and_pc_status":
+        return "🖥️ 正在检测阿里云与电脑状态…"
+    if fn_name in {"manage_schedule", "manage_memory", "manage_todo", "manage_expense"}:
+        return "📝 正在处理个人事务记录…"
+    return "⚙️ 正在调用工具处理…"
+
+
+async def _run_deepseek_agent(
+    user_id: str,
+    text: str,
+    use_pro: bool = False,
+    on_chunk: Callable[[str], Awaitable[None]] | None = None,
+) -> str:
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
     if use_pro:
@@ -788,7 +817,10 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
         max_tokens = 800
         req_timeout = 45.0
     if not api_key:
-        return "尚未配置 DEEPSEEK_API_KEY，暂时只能使用「状态 / 睡眠 / 健康 / 随手记 内容 / 日志 / 帮助」零费用快捷指令。"
+        msg = "尚未配置 DEEPSEEK_API_KEY，暂时只能使用「状态 / 睡眠 / 健康 / 随手记 内容 / 日志 / 帮助」零费用快捷指令。"
+        if on_chunk is not None:
+            await on_chunk(msg)
+        return msg
 
     # 30分钟滑动窗口、最多6条历史；system 完全静态不变以命中 DeepSeek 前缀缓存
     ctx_token = _CURRENT_USER_ID.set(user_id)
@@ -809,10 +841,52 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
     total_miss = 0
     total_out = 0
 
+    stream_state: dict[str, Any] = {
+        "any_emitted": False,
+        "first_content": True,
+        "last_send_ts": 0.0,
+        "tool_hints": 0,
+        "last_hint": "",
+        "content_sent": False,
+    }
+
+    async def _emit(chunk_text: str, is_hint: bool = False) -> None:
+        cleaned = (chunk_text or "").strip()
+        if on_chunk is None or not cleaned:
+            return
+        if not is_hint:
+            if use_pro and stream_state["first_content"]:
+                cleaned = f"[Pro深度模式]\n{cleaned}"
+            stream_state["first_content"] = False
+            stream_state["content_sent"] = True
+        stream_state["any_emitted"] = True
+        stream_state["last_send_ts"] = time.monotonic()
+        await on_chunk(cleaned)
+
+    async def _delayed_thinking_hint() -> None:
+        try:
+            await asyncio.sleep(2.2)
+            if not stream_state["any_emitted"]:
+                hint = "🧠 正在开启 V4-Pro 深度思考，请稍候…" if use_pro else "⏳ 正在思考处理中…"
+                stream_state["last_hint"] = hint
+                await _emit(hint, is_hint=True)
+        except asyncio.CancelledError:
+            pass
+
+    hint_task: asyncio.Task[None] | None = (
+        asyncio.create_task(_delayed_thinking_hint()) if on_chunk is not None else None
+    )
+
     try:
-        async with httpx.AsyncClient(timeout=req_timeout) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(req_timeout, connect=10.0)) as client:
             for _ in range(6):
-                resp = await client.post(
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tool_calls_map: dict[int, dict[str, Any]] = {}
+                pending_buf = ""
+
+                async with client.stream(
+                    "POST",
                     f"{base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                     json={
@@ -822,26 +896,121 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
                         "tool_choice": "auto",
                         "temperature": 0.3,
                         "max_tokens": max_tokens,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
                     },
-                )
-                if resp.status_code != 200:
-                    return f"DeepSeek 接口返回异常 (HTTP {resp.status_code}): {resp.text[:200]}"
+                ) as resp:
+                    if resp.status_code != 200:
+                        err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                        err_msg = f"DeepSeek 接口返回异常 (HTTP {resp.status_code}): {err_body[:200]}"
+                        await _emit(err_msg, is_hint=False)
+                        return err_msg
 
-                data = resp.json()
-                usage = data.get("usage") or {}
-                total_hit += int(usage.get("prompt_cache_hit_tokens", 0))
-                total_miss += int(usage.get("prompt_cache_miss_tokens", 0))
-                total_out += int(usage.get("completion_tokens", 0))
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
 
-                choice = data["choices"][0]
-                msg = choice["message"]
-                tool_calls = msg.get("tool_calls") or []
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict):
+                            total_hit += int(usage.get("prompt_cache_hit_tokens", 0))
+                            total_miss += int(usage.get("prompt_cache_miss_tokens", 0))
+                            total_out += int(usage.get("completion_tokens", 0))
+
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+
+                        r_piece = delta.get("reasoning_content")
+                        if isinstance(r_piece, str) and r_piece:
+                            reasoning_parts.append(r_piece)
+
+                        for tc_delta in delta.get("tool_calls") or []:
+                            idx = int(tc_delta.get("index", 0))
+                            entry = tool_calls_map.setdefault(
+                                idx,
+                                {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc_delta.get("id"):
+                                entry["id"] = tc_delta["id"]
+                            if tc_delta.get("type"):
+                                entry["type"] = tc_delta["type"]
+                            fn_delta = tc_delta.get("function") or {}
+                            if fn_delta.get("name"):
+                                entry["function"]["name"] += fn_delta["name"]
+                            if fn_delta.get("arguments"):
+                                entry["function"]["arguments"] += fn_delta["arguments"]
+
+                        c_piece = delta.get("content")
+                        if isinstance(c_piece, str) and c_piece:
+                            content_parts.append(c_piece)
+                            if on_chunk is not None and not tool_calls_map:
+                                pending_buf += c_piece
+                                stripped_buf = pending_buf.strip()
+                                in_code_fence = (pending_buf.count("```") % 2) != 0
+                                elapsed = time.monotonic() - float(stream_state["last_send_ts"])
+                                if (
+                                    not in_code_fence
+                                    and stripped_buf
+                                    and elapsed >= 1.5
+                                    and (
+                                        (len(stripped_buf) >= 180 and pending_buf.endswith("\n\n"))
+                                        or (len(stripped_buf) >= 360 and pending_buf.endswith("\n"))
+                                    )
+                                ):
+                                    if hint_task and not hint_task.done():
+                                        hint_task.cancel()
+                                    await _emit(stripped_buf, is_hint=False)
+                                    pending_buf = ""
+
+                tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map)]
+                full_round_text = "".join(content_parts).strip()
 
                 if not tool_calls:
-                    final_reply = (msg.get("content") or "").strip() or "处理完成。"
+                    final_reply = full_round_text or "处理完成。"
+                    if on_chunk is not None:
+                        if hint_task and not hint_task.done():
+                            hint_task.cancel()
+                        tail_out = pending_buf.strip()
+                        if tail_out:
+                            await _emit(tail_out, is_hint=False)
+                        elif not stream_state["content_sent"]:
+                            await _emit(final_reply, is_hint=False)
                     break
 
-                messages.append(msg)
+                # 本轮需要调工具：清掉可能仅作过渡的缓冲，发送精简工具状态提示（最多 2 次）
+                pending_buf = ""
+                if on_chunk is not None and stream_state["tool_hints"] < 2:
+                    label = _tool_progress_label(tool_calls[0]["function"]["name"])
+                    elapsed = time.monotonic() - float(stream_state["last_send_ts"])
+                    if label != stream_state["last_hint"] and (not stream_state["any_emitted"] or elapsed >= 1.5):
+                        if hint_task and not hint_task.done():
+                            hint_task.cancel()
+                        stream_state["tool_hints"] += 1
+                        stream_state["last_hint"] = label
+                        await _emit(label, is_hint=True)
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": full_round_text or None,
+                    "tool_calls": tool_calls,
+                }
+                if reasoning_parts:
+                    assistant_msg["reasoning_content"] = "".join(reasoning_parts)
+                messages.append(assistant_msg)
+
                 for tc in tool_calls:
                     fn_name = tc["function"]["name"]
                     try:
@@ -868,6 +1037,12 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
                         }
                     )
     finally:
+        if hint_task and not hint_task.done():
+            hint_task.cancel()
+            try:
+                await hint_task
+            except asyncio.CancelledError:
+                pass
         _CURRENT_USER_ID.reset(ctx_token)
 
     logger.info(
@@ -881,31 +1056,46 @@ async def _run_deepseek_agent(user_id: str, text: str, use_pro: bool = False) ->
 
     if not final_reply:
         final_reply = "本次操作步骤较多，已完成前置调用但未生成最终总结，请回复「日志」或追问查看进度。"
+        if on_chunk is not None and not stream_state["content_sent"]:
+            await _emit(final_reply, is_hint=False)
 
     _append_history(user_id, "user", text)
     _append_history(user_id, "assistant", final_reply)
     return f"[Pro深度模式]\n{final_reply}" if use_pro else final_reply
 
 
-async def process_incoming_text(user_id: str, text: str) -> str:
-    """统一文本处理引擎：支持企微回调与个人微信 ClawBot iLink 通道复用。"""
+async def process_incoming_text(
+    user_id: str,
+    text: str,
+    on_chunk: Callable[[str], Awaitable[None]] | None = None,
+) -> str:
+    """统一文本处理引擎：支持流式逐段输出与一次性返回（供定时任务复用）。"""
     clean = (text or "").strip()
     m_pro = _PRO_MODE_RE.match(clean)
     if m_pro:
         pro_query = m_pro.group(1).strip()
-        return await _run_deepseek_agent(user_id, pro_query, use_pro=True)
+        return await _run_deepseek_agent(user_id, pro_query, use_pro=True, on_chunk=on_chunk)
 
     fast_reply = await _try_fast_command(user_id, text)
     if fast_reply is not None:
+        if on_chunk is not None:
+            await on_chunk(fast_reply)
         return fast_reply
 
-    return await _run_deepseek_agent(user_id, text)
+    return await _run_deepseek_agent(user_id, text, on_chunk=on_chunk)
 
 
 async def _process_user_message(user_id: str, text: str) -> None:
+    emitted: list[str] = []
+
+    async def _push_bubble(chunk: str) -> None:
+        emitted.append(chunk)
+        await asyncio.to_thread(send_wechat_notification, "", chunk, user_id)
+
     try:
-        reply = await process_incoming_text(user_id, text)
-        await asyncio.to_thread(send_wechat_notification, "", reply, user_id)
+        reply = await process_incoming_text(user_id, text, on_chunk=_push_bubble)
+        if not emitted and reply:
+            await asyncio.to_thread(send_wechat_notification, "", reply, user_id)
     except Exception as exc:
         logger.exception("Error processing WeCom message from %s", user_id)
         try:
