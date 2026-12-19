@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 import english_coach
 import hub_store
+import proactive_brain
 from wechat_notifier import send_wechat_file, send_wechat_notification
 from wecom_bot import (
     _call_vision_api_optional,
@@ -42,6 +43,7 @@ async def _lifespan(_app: FastAPI):
     init_bot_db()
     hub_store.init_hub_db()
     english_coach.init_english_db()
+    proactive_brain.init_proactive_db()
     stop_event = asyncio.Event()
     sched_task = asyncio.create_task(scheduler_loop(stop_event))
     guard_task = asyncio.create_task(health_guardian_loop(stop_event))
@@ -91,6 +93,19 @@ def verify_gateway_key(api_key: str = Depends(_extract_api_key)) -> None:
         raise HTTPException(status_code=500, detail="网关未配置 MUSE_PC_API_KEY")
     if not api_key or not hmac.compare_digest(api_key, expected):
         raise HTTPException(status_code=401, detail="无效的 API Key")
+
+
+def verify_mail_bridge_key(
+    x_mail_bridge_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    provided = (x_mail_bridge_key or "").strip() or _extract_api_key(x_api_key, authorization)
+    expected = os.getenv("MAIL_BRIDGE_SECRET", "").strip() or os.getenv("MUSE_PC_API_KEY", "").strip()
+    if not expected:
+        raise HTTPException(status_code=500, detail="网关未配置 MAIL_BRIDGE_SECRET")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="无效的 Mail Bridge Key")
 
 
 def _pc_agent_url(path: str) -> str:
@@ -486,3 +501,30 @@ async def approvals_confirm(req: ConfirmApprovalRequest):
 @app.get("/api/v1/audit/recent", dependencies=[Depends(verify_gateway_key)], summary="查看电脑端最近操作与测试执行审计日志")
 async def audit_recent(limit: int = 30):
     return await _forward_to_pc("GET", "/api/v1/audit/recent", params={"limit": limit}, timeout=15.0)
+
+
+class MailItem(BaseModel):
+    msg_id: str = Field(..., max_length=160)
+    thread_id: str = Field(default="", max_length=160)
+    sender: str = Field(default="", max_length=240)
+    subject: str = Field(default="", max_length=300)
+    snippet: str = Field(default="", max_length=600)
+    body_preview: str = Field(default="", max_length=2000)
+    received_at: str = Field(default="", max_length=64)
+    labels: Any = Field(default="")
+
+
+class MailIngestRequest(BaseModel):
+    emails: list[MailItem] = Field(default_factory=list, max_length=50)
+    dry_run: bool = Field(default=False, description="仅入库判别，不推送微信（用于测试）")
+
+
+@app.post("/api/v1/mail/ingest", dependencies=[Depends(verify_mail_bridge_key)], summary="接收 Google Apps Script 推送的 Gmail 新邮件摘要并触发重要邮件提醒")
+async def mail_ingest(req: MailIngestRequest):
+    payload = [item.model_dump() for item in req.emails]
+    res = await proactive_brain.ingest_emails(
+        payload,
+        send_notify_fn=send_wechat_notification,
+        notify_live=not req.dry_run,
+    )
+    return res

@@ -29,6 +29,7 @@ from fastapi import HTTPException
 import file_parser
 import english_coach
 import hub_store
+import proactive_brain
 from web_tools import fetch_webpage, web_search
 from wechat_notifier import download_wecom_media, send_wechat_file, send_wechat_notification
 
@@ -57,7 +58,10 @@ HELP_TEXT = """【0费用秒回（不花余额）】
 【180 天英语闭环（0 Token 快捷）】
 - 英语打卡 / 英语保底 / 英语进度 / 今日英语 / 英语复习 / 暂停英语 / 恢复英语
 
-【自然语言直聊（DeepSeek V4.1-Flash + 33 工具）】
+【主动思考与邮箱（0 Token 快捷）】
+- 邮件 / 关注雷达 / 暂停主动巡检 / 恢复主动巡检
+
+【自然语言直聊（DeepSeek V4.1-Flash + 35 工具）】
 - "每天早上9点半自动发我昨晚睡眠总结"
 - "帮我把电脑 D:\\workfiles\\report.pdf 发到微信"
 - "截个屏看看我电脑当前弹窗报什么错"
@@ -118,6 +122,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "manage_todo", "description": "管理待办事项(添加/列出/完成/删除)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "done", "delete"]}, "content": {"type": "string"}, "due_hint": {"type": "string"}, "todo_id": {"type": "integer"}, "keyword": {"type": "string"}, "include_done": {"type": "boolean", "default": False}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_expense", "description": "记账/查看消费统计/删除账目", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "summary", "delete"]}, "amount": {"type": "number"}, "note": {"type": "string"}, "category": {"type": "string"}, "period": {"type": "string", "enum": ["today", "week", "month", "all"], "default": "month"}, "expense_id": {"type": "integer"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_english_study", "description": "记录180天英语学习打卡(完整70m/保底15m/自定义时长)、查询进度统计、获取今日语料包、触发艾宾浩斯复习或修改推送时间(13:30/18:30/23:00等)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["checkin", "progress", "today_pack", "review", "get_config", "set_config"]}, "mode": {"type": "string", "enum": ["full", "fallback", "custom"], "default": "full"}, "minutes": {"type": "integer", "description": "自定义学习分钟数"}, "note": {"type": "string"}, "review_time": {"type": "string", "description": "HH:MM 如 13:30"}, "news_time": {"type": "string", "description": "HH:MM 如 18:30"}, "remind_time": {"type": "string", "description": "HH:MM 如 23:00"}, "enabled": {"type": "boolean"}, "stage_override": {"type": "string", "description": "auto 或 1/2/3"}, "force_refresh": {"type": "boolean", "default": False}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "query_emails", "description": "查询通过 Gmail 推送桥同步到云端的近期邮件（支持关键词搜索、仅看重要邮件）", "parameters": {"type": "object", "properties": {"keyword": {"type": "string", "default": ""}, "limit": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20}, "important_only": {"type": "boolean", "default": False}}, "required": []}}},
+    {"type": "function", "function": {"name": "manage_proactive_radar", "description": "查看/更新个人画像与关注雷达项(学校/offer/技术动态)、开关主动心跳或睡眠感知、修改心跳时段、手动跑一次雷达巡检", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["status", "set_profile", "add_watch", "delete_watch", "toggle_watch", "set_config", "run_now"]}, "profile_text": {"type": "string"}, "item_id": {"type": "string"}, "title": {"type": "string"}, "category": {"type": "string", "description": "school|career|tech|life|general"}, "query": {"type": "string"}, "target_url": {"type": "string"}, "notes": {"type": "string"}, "enabled": {"type": "boolean"}, "sleep_watch_enabled": {"type": "boolean"}, "heartbeat_slots": {"type": "string", "description": "HH:MM 逗号分隔，如 10:30,15:30,21:00"}, "notify_live": {"type": "boolean", "default": False}}, "required": ["action"]}}},
 ]
 
 # -------------------- SQLite 去重与短期多轮记忆 --------------------
@@ -160,6 +166,7 @@ def init_bot_db() -> None:
             """
         )
     english_coach.init_english_db()
+    proactive_brain.init_proactive_db()
 
 
 def _mark_msg_seen_if_new(msg_id: str) -> bool:
@@ -306,9 +313,79 @@ async def _tool_get_status(_: dict[str, Any]) -> dict[str, Any]:
     return {"server": srv, "pc": pc}
 
 
+def _extract_shealth_summaries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    for key in ("daily_summaries", "summaries", "days"):
+        val = data.get(key)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _ms_to_sh_hhmm(ms: Any) -> str:
+    if ms is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000.0, tz=hub_store.TZ_SH).strftime("%H:%M")
+    except Exception:
+        return ""
+
+
 async def _tool_get_health(args: dict[str, Any]) -> dict[str, Any]:
-    days = int(args.get("days", 2))
-    return await _call_shealth("/api/v1/summary/recent", params={"days": days})
+    days = max(1, min(30, int(args.get("days", 2))))
+    summary_res = await _call_shealth("/api/v1/summary/recent", params={"days": days})
+    if not isinstance(summary_res, dict) or summary_res.get("status") == "error":
+        return summary_res
+
+    rows = _extract_shealth_summaries(summary_res)
+    sleep_by_date: dict[str, dict[str, Any]] = {}
+    compact_sleep_records: list[dict[str, Any]] = []
+    try:
+        rec_res = await _call_shealth("/api/v1/records", params={"data_type": "sleep", "limit": max(days + 6, 12)})
+        items = rec_res.get("items") if isinstance(rec_res, dict) else []
+        if isinstance(items, list):
+            counts: dict[str, int] = {}
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                ld = str(it.get("local_date") or "").strip()
+                if not ld:
+                    continue
+                counts[ld] = counts.get(ld, 0) + 1
+                p = it.get("payload") if isinstance(it.get("payload"), dict) else {}
+                stages = p.get("stages") if isinstance(p.get("stages"), dict) else {}
+                actual_min = p.get("actual_sleep_min")
+                if actual_min is None:
+                    actual_min = p.get("total_min")
+                detail = {
+                    "local_date": ld,
+                    "bed_start": _ms_to_sh_hhmm(it.get("start_time_ms")),
+                    "bed_end": _ms_to_sh_hhmm(it.get("end_time_ms")),
+                    "session_duration_min": p.get("session_duration_min"),
+                    "actual_sleep_min": actual_min,
+                    "sleep_score": p.get("sleep_score"),
+                    "deep_min": stages.get("deep_min"),
+                    "light_min": stages.get("light_min"),
+                    "rem_min": stages.get("rem_min"),
+                    "awake_min": stages.get("awake_min"),
+                }
+                prev = sleep_by_date.get(ld)
+                if prev is None or float(detail.get("actual_sleep_min") or 0) >= float(prev.get("actual_sleep_min") or 0):
+                    sleep_by_date[ld] = detail
+            for ld, d in sleep_by_date.items():
+                d["record_count"] = counts.get(ld, 1)
+                compact_sleep_records.append(d)
+            compact_sleep_records.sort(key=lambda x: x["local_date"], reverse=True)
+    except Exception as exc:
+        logger.warning("Fetch sleep raw records failed: %s", exc)
+
+    for r in rows:
+        ld = str(r.get("local_date") or r.get("date") or "").strip()
+        if ld in sleep_by_date:
+            r["sleep_detail"] = sleep_by_date[ld]
+    summary_res["sleep_records"] = compact_sleep_records[:days]
+    return summary_res
 
 
 async def _tool_create_memo(args: dict[str, Any]) -> dict[str, Any]:
@@ -538,6 +615,54 @@ async def _tool_manage_english_study(args: dict[str, Any]) -> dict[str, Any]:
     return {"status": "error", "detail": f"未知 action: {act}"}
 
 
+async def _tool_query_emails(args: dict[str, Any]) -> dict[str, Any]:
+    kw = str(args.get("keyword") or "").strip()
+    lim = int(args.get("limit") or 8)
+    imp_only = bool(args.get("important_only", False))
+    items = proactive_brain.list_recent_emails(limit=lim, keyword=kw, important_only=imp_only)
+    return {"status": "ok", "count": len(items), "emails": items}
+
+
+async def _tool_manage_proactive_radar(args: dict[str, Any]) -> dict[str, Any]:
+    act = str(args.get("action") or "status").strip()
+    if act == "status":
+        return {
+            "status": "ok",
+            "config": proactive_brain.get_config(),
+            "watchlist": proactive_brain.list_watchlist(include_disabled=True),
+            "summary_text": proactive_brain.format_radar_status_text(),
+        }
+    if act == "set_profile":
+        return proactive_brain.set_profile(str(args.get("profile_text") or ""))
+    if act == "add_watch":
+        return proactive_brain.add_watch_item(
+            title=str(args.get("title") or ""),
+            category=str(args.get("category") or "general"),
+            query=str(args.get("query") or ""),
+            target_url=str(args.get("target_url") or ""),
+            notes=str(args.get("notes") or ""),
+            item_id=args.get("item_id"),
+        )
+    if act == "delete_watch":
+        return proactive_brain.delete_watch_item(str(args.get("item_id") or ""))
+    if act == "toggle_watch":
+        return proactive_brain.toggle_watch_item(str(args.get("item_id") or ""), bool(args.get("enabled", True)))
+    if act == "set_config":
+        updates = {
+            k: args[k]
+            for k in ("enabled", "sleep_watch_enabled", "heartbeat_slots")
+            if k in args and args[k] is not None
+        }
+        return proactive_brain.set_config(updates)
+    if act == "run_now":
+        return await proactive_brain.run_radar_now(
+            send_notify_fn=send_wechat_notification,
+            fetch_health_fn=_tool_get_health,
+            notify_live=bool(args.get("notify_live", False)),
+        )
+    return {"status": "error", "detail": f"未知 action: {act}"}
+
+
 TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
     "get_server_and_pc_status": _tool_get_status,
     "get_health_summary": _tool_get_health,
@@ -572,6 +697,8 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "manage_todo": _tool_manage_todo,
     "manage_expense": _tool_manage_expense,
     "manage_english_study": _tool_manage_english_study,
+    "query_emails": _tool_query_emails,
+    "manage_proactive_radar": _tool_manage_proactive_radar,
 }
 
 # -------------------- 模式 A：零费用极速快捷指令（含自然短句直通） --------------------
@@ -630,21 +757,40 @@ def extract_fast_memo_text(clean_text: str) -> str | None:
 def _format_health_quick(data: dict[str, Any]) -> str:
     if data.get("status") == "error":
         return f"查询三星健康失败：{data.get('detail')}"
-    days_list = data.get("days") or data.get("summaries") or []
+    days_list = _extract_shealth_summaries(data)
     if not days_list:
         return "最近 2 天暂未查到三星健康同步记录。"
     lines = []
     for d in days_list[:2]:
-        dt = d.get("date", "未知日期")
-        steps = d.get("steps", "-")
+        dt = d.get("local_date") or d.get("date") or "未知日期"
+        steps = d.get("steps_total", d.get("steps", "-"))
         cal = d.get("active_calories", d.get("calories", "-"))
-        hr = d.get("avg_hr", d.get("heart_rate_avg", "-"))
+        hr = d.get("hr_avg", d.get("avg_hr", d.get("heart_rate_avg", "-")))
         spo2 = d.get("spo2_avg", "-")
-        sleep_min = d.get("sleep_actual_minutes") or d.get("sleep_minutes") or d.get("sleep_total_minutes")
-        sleep_str = f"{round(float(sleep_min) / 60, 1)}h" if sleep_min is not None else "-"
-        score = d.get("sleep_score", "-")
-        energy = d.get("energy_score", "-")
-        lines.append(f"[{dt}]\n步数:{steps} | 热量:{cal} | 均心率:{hr} | 血氧:{spo2}\n实际睡眠:{sleep_str} (评分:{score}) | 能量:{energy}")
+        sd = d.get("sleep_detail") if isinstance(d.get("sleep_detail"), dict) else {}
+        sleep_min = sd.get("actual_sleep_min")
+        if sleep_min is None:
+            sleep_min = d.get("sleep_total_min") or d.get("sleep_actual_minutes") or d.get("sleep_minutes")
+        if sleep_min is not None:
+            sm = int(round(float(sleep_min)))
+            sleep_str = f"{sm // 60}h{sm % 60:02d}m"
+        else:
+            sleep_str = "-"
+        score = sd.get("sleep_score") if sd.get("sleep_score") is not None else d.get("sleep_score", "-")
+        bed_str = f" ({sd['bed_start']}–{sd['bed_end']})" if sd.get("bed_start") and sd.get("bed_end") else ""
+        deep_m = sd.get("deep_min") if sd.get("deep_min") is not None else d.get("sleep_deep_min")
+        light_m = sd.get("light_min") if sd.get("light_min") is not None else d.get("sleep_light_min")
+        rem_m = sd.get("rem_min") if sd.get("rem_min") is not None else d.get("sleep_rem_min")
+        awake_m = sd.get("awake_min") if sd.get("awake_min") is not None else d.get("sleep_awake_min")
+        stage_line = (
+            f"\n深睡 {deep_m}m | 浅睡 {light_m}m | REM {rem_m}m | 清醒 {awake_m}m"
+            if deep_m is not None
+            else ""
+        )
+        lines.append(
+            f"[{dt}]\n步数:{steps} | 热量:{cal} | 均心率:{hr} | 血氧:{spo2}\n"
+            f"实际睡眠:{sleep_str}{bed_str} | 评分:{score}{stage_line}"
+        )
     return "\n\n".join(lines)
 
 
@@ -845,6 +991,20 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
         c = res["config"]
         return f"已恢复 180 天英语自动推送（0 Token）：{c['review_time']} 复习｜{c['news_time']} 语料｜{c['remind_time']} 保底提醒。"
 
+    if clean in {"邮件", "查邮件", "最近邮件", "邮箱"}:
+        return proactive_brain.format_recent_emails_text(limit=8)
+
+    if clean in {"雷达", "关注雷达", "个人画像", "主动巡检"}:
+        return proactive_brain.format_radar_status_text()
+
+    if clean in {"暂停主动巡检", "关闭主动巡检"}:
+        proactive_brain.set_config({"enabled": False})
+        return "已暂停自主心跳与主动雷达巡检（0 Token）。重要邮件即时提醒不受影响，发「恢复主动巡检」可重新开启。"
+
+    if clean in {"恢复主动巡检", "开启主动巡检"}:
+        res = proactive_brain.set_config({"enabled": True})
+        return f"已恢复自主心跳与主动雷达巡检（0 Token，时段：{res['config'].get('heartbeat_slots', '')}）。"
+
     memo_text = extract_fast_memo_text(clean)
     if memo_text:
         res = await _tool_create_memo({"content": memo_text, "visibility": "public"})
@@ -885,6 +1045,10 @@ def _tool_progress_label(fn_name: str) -> str:
         return "📝 正在处理个人事务记录…"
     if fn_name == "manage_english_study":
         return "🎓 正在处理英语学习计划…"
+    if fn_name == "query_emails":
+        return "📧 正在检索已同步的 Gmail 邮件…"
+    if fn_name == "manage_proactive_radar":
+        return "📡 正在管理个人画像与关注雷达…"
     return "⚙️ 正在调用工具处理…"
 
 
@@ -1503,12 +1667,14 @@ async def _execute_due_job(job: dict[str, Any]) -> None:
 async def scheduler_loop(stop_event: asyncio.Event) -> None:
     hub_store.init_hub_db()
     english_coach.init_english_db()
+    proactive_brain.init_proactive_db()
     while not stop_event.is_set():
         try:
             due = await asyncio.to_thread(hub_store.claim_due_jobs)
             for job in due:
                 asyncio.create_task(_execute_due_job(job))
             await english_coach.tick_english_schedules(send_wechat_notification, _call_blog_kb)
+            await proactive_brain.tick_proactive_brain(send_wechat_notification, _tool_get_health)
         except Exception:
             logger.exception("scheduler_loop tick failed")
         try:
@@ -1572,8 +1738,8 @@ async def health_guardian_loop(stop_event: asyncio.Event) -> None:
             now_dt = hub_store.now_sh()
             if now_dt.hour >= 11:
                 h_data = await _tool_get_health({"days": 2})
-                days_list = h_data.get("days") or h_data.get("summaries") or []
-                dates = {d.get("date") for d in days_list if isinstance(d, dict)}
+                days_list = _extract_shealth_summaries(h_data)
+                dates = {d.get("local_date") or d.get("date") for d in days_list if isinstance(d, dict)}
                 today_s = now_dt.strftime("%Y-%m-%d")
                 yest_s = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
                 if not ({today_s, yest_s} & dates) and h_data.get("status") != "error":
