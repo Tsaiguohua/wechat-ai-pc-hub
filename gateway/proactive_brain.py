@@ -567,10 +567,10 @@ async def check_sleep_arrival(
     if not force_preview:
         if cfg.get("sleep_last_notified_date") == today_str:
             return {"status": "already_notified", "date": today_str}
-        if not (7 <= now_dt.hour < 21):
+        if not (6 <= now_dt.hour < 22):
             return {"status": "outside_window"}
         now_mono = time.monotonic()
-        if _LAST_SLEEP_POLL_TS > 0 and (now_mono - _LAST_SLEEP_POLL_TS) < 600.0:
+        if _LAST_SLEEP_POLL_TS > 0 and (now_mono - _LAST_SLEEP_POLL_TS) < 300.0:
             return {"status": "throttled"}
         _LAST_SLEEP_POLL_TS = now_mono
 
