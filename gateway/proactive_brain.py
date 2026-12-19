@@ -332,7 +332,7 @@ def format_radar_status_text() -> str:
         f"• 睡眠到达感知：{sleep_txt}（上次推送：{cfg.get('sleep_last_notified_date') or '暂无'}）",
     ]
     if profile:
-        p_disp = profile if len(profile) <= 220 else (profile[:218] + "…")
+        p_disp = profile if len(profile) <= 520 else (profile[:518] + "…")
         lines.append(f"\n👤 当前个人画像：\n{p_disp}")
     else:
         lines.append("\n👤 当前个人画像：（尚未设置）")
@@ -624,7 +624,10 @@ async def check_sleep_arrival(
 
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now_dt.weekday()]
     late_hint = "（当前已过上午 11:00，属于午后/晚起同步到达）" if now_dt.hour >= 11 else ""
+    profile_brief = get_profile()
+    profile_ctx = f"用户画像与目标背景（仅用于自然贴合地提一句作息与减脂/增肌相关性，不必逐项复述）：\n{profile_brief[:600]}\n\n" if profile_brief else ""
     facts = (
+        f"{profile_ctx}"
         f"今天：{today_str}（{weekday_cn}），当前北京时间 {now_dt.strftime('%H:%M')} {late_hint}\n"
         f"原始睡眠条目核对：共 {rec_cnt} 条\n"
         f"- 在床：{bed_range}（约 {_fmt_hm(sess_min)}）\n"
@@ -688,25 +691,86 @@ def _pick_due_watch_items(now_dt: datetime, force_all: bool = False) -> list[dic
     today_str = now_dt.strftime("%Y-%m-%d")
     items = [it for it in list_watchlist(include_disabled=False) if force_all or it.get("last_checked_date") != today_str]
     if force_all or not items:
-        return items[:3]
+        return items[:4]
     hour = now_dt.hour
     if hour < 13:
         preferred = [it for it in items if it.get("category") == "school"]
     elif hour < 18:
         preferred = [it for it in items if it.get("category") in {"career", "tech"}]
     else:
-        preferred = items
+        preferred = [it for it in items if it.get("category") == "health"] + [it for it in items if it.get("category") != "health"]
     return (preferred or items)[:2]
 
 
-async def _gather_radar_signals(items: list[dict[str, Any]], today_str: str) -> list[dict[str, Any]]:
+async def _gather_radar_signals(
+    items: list[dict[str, Any]],
+    today_str: str,
+    fetch_health_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
     signals: list[dict[str, Any]] = []
     for it in items:
         wid = it["id"]
-        query = it["query"]
+        category = str(it.get("category") or "").lower()
+        query = str(it.get("query") or "")
         target_url = (it.get("target_url") or "").strip()
-        hits: list[dict[str, str]] = []
 
+        if category == "health" or query.startswith("local:shealth"):
+            ekey = f"health_daily:{today_str}"
+            if fetch_health_fn is not None and not is_event_sent(ekey):
+                try:
+                    h_data = await fetch_health_fn({"days": 7})
+                    raw_rows = (
+                        h_data.get("daily_summaries")
+                        or h_data.get("summaries")
+                        or h_data.get("days")
+                        if isinstance(h_data, dict)
+                        else []
+                    )
+                    daily_7d: list[dict[str, Any]] = []
+                    if isinstance(raw_rows, list):
+                        for r in raw_rows[:7]:
+                            if not isinstance(r, dict):
+                                continue
+                            sd = r.get("sleep_detail") if isinstance(r.get("sleep_detail"), dict) else {}
+                            daily_7d.append(
+                                {
+                                    "local_date": r.get("local_date") or r.get("date"),
+                                    "steps_total": r.get("steps_total"),
+                                    "active_calories": r.get("active_calories"),
+                                    "hr_avg": r.get("hr_avg"),
+                                    "hr_min": r.get("hr_min"),
+                                    "hr_max": r.get("hr_max"),
+                                    "spo2_avg": r.get("spo2_avg"),
+                                    "spo2_min": r.get("spo2_min"),
+                                    "weight_kg": r.get("weight_kg"),
+                                    "body_fat_pct": r.get("body_fat_pct"),
+                                    "skeletal_muscle_kg": r.get("skeletal_muscle_kg"),
+                                    "bed_start": sd.get("bed_start"),
+                                    "bed_end": sd.get("bed_end"),
+                                    "actual_sleep_min": sd.get("actual_sleep_min") if sd.get("actual_sleep_min") is not None else r.get("sleep_total_min"),
+                                    "sleep_score": sd.get("sleep_score"),
+                                    "deep_min": sd.get("deep_min") if sd.get("deep_min") is not None else r.get("sleep_deep_min"),
+                                    "awake_min": sd.get("awake_min") if sd.get("awake_min") is not None else r.get("sleep_awake_min"),
+                                }
+                            )
+                    ex_list = h_data.get("exercise_records") if isinstance(h_data, dict) and isinstance(h_data.get("exercise_records"), list) else []
+                    signals.append(
+                        {
+                            "id": wid,
+                            "title": it["title"],
+                            "category": "health",
+                            "event_key": ekey,
+                            "daily_7d": daily_7d,
+                            "exercise_recent": ex_list[:8],
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Health radar fetch failed for %s: %s", wid, exc)
+            with hub_store._conn() as conn:
+                conn.execute("UPDATE proactive_watchlist SET last_checked_date = ? WHERE id = ?", (today_str, wid))
+            continue
+
+        hits: list[dict[str, str]] = []
         try:
             sr = await web_search({"query": query, "max_results": 4, "topic": "general", "days": 7})
             raw_list = sr.get("results") if isinstance(sr, dict) else []
@@ -784,12 +848,13 @@ async def _evaluate_heartbeat(
         "open_todos": todos[:10],
     }
     sys_p = (
-        "你是用户的主动思考型私人微信助理。你在后台刚醒来巡检了一圈用户的学校/职场/技术关注雷达、新邮件与未完成待办。\n"
+        "你是用户的主动思考型私人微信助理。你在后台刚醒来巡检了一圈用户的学校/职场/技术/身体健康关注雷达、新邮件与未完成待办。\n"
         "【核心铁律：宁缺毋滥】\n"
-        "- 只有真正新鲜、与用户画像强相关、有明确时效或实用价值（如学校毕业/图像采集/盲审/答辩新通知、签约公司/入职动态、高价值端侧 NPU/量化实战动态、未提醒的重要邮件或临期待办）时，才决定发微信提醒。\n"
+        "- 网页/邮件信号：只有真正新鲜、与用户画像强相关、有明确时效或实用价值（如学校毕业/图像采集/盲审/答辩新通知、签约公司/入职动态、高价值技术动态、未提醒的重要邮件或临期待办）才提醒。\n"
+        "- 身体健康信号（category=health）：结合用户画像里的身体基线与目标（体重/体脂/内脏脂肪/肌肉控制等），重点盯连续晚睡或睡眠不足、步数与运动消耗偏低或达标进步、静息心率或夜间最低血氧异常波动（如<90%）、以及新同步的体重/体脂/肌肉变化。若有明显异常、不良趋势或值得鼓励的进步就自然提醒并给 1 句具体可执行建议；若全天平稳无新变化也可静默。\n"
         "- 如果都是泛泛旧新闻、广告、营销软文、或没有值得打扰的新进展，**必须返回 should_notify=false 保持静默**！\n"
         "- 严格只输出合法 JSON：\n"
-        '{"should_notify": true/false, "event_keys": ["已采纳信号对应的event_key"], "title": "精简标题(<=16字)", "message": "像朋友发微信一样的自然提醒正文(带来源链接如有，<=350字)"}'
+        '{"should_notify": true/false, "event_keys": ["已采纳信号对应的event_key"], "title": "精简标题(<=16字)", "message": "像朋友发微信一样的自然提醒正文(带来源链接如有，<=380字)"}'
     )
     usr_p = f"用户画像：\n{profile or '（未填写）'}\n\n本次巡检新信号：\n{json.dumps(payload_desc, ensure_ascii=False)[:6000]}"
     raw = await _call_deepseek_text(sys_p, usr_p, max_tokens=550, temperature=0.2)
@@ -826,7 +891,7 @@ async def run_radar_now(
     now_dt = hub_store.now_sh()
     today_str = now_dt.strftime("%Y-%m-%d")
     items = _pick_due_watch_items(now_dt, force_all=True)
-    signals = await _gather_radar_signals(items, today_str)
+    signals = await _gather_radar_signals(items, today_str, fetch_health_fn=fetch_health_fn)
     todos = _fetch_open_todos_safe(get_todos_fn)
     decision = await _evaluate_heartbeat(send_notify_fn, signals, todos, notify_live=notify_live)
     return {
@@ -874,7 +939,7 @@ async def tick_proactive_brain(
         _set_cfg("last_heartbeat_slot", due_slot)
         try:
             watch_items = _pick_due_watch_items(now_dt, force_all=False)
-            signals = await _gather_radar_signals(watch_items, today_str) if watch_items else []
+            signals = await _gather_radar_signals(watch_items, today_str, fetch_health_fn=fetch_health_fn) if watch_items else []
             todos = _fetch_open_todos_safe(get_todos_fn)
             out["heartbeat"] = await _evaluate_heartbeat(send_notify_fn, signals, todos, notify_live=True)
             out["checked_items"] = [it["id"] for it in watch_items]

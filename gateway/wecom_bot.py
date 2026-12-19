@@ -385,6 +385,40 @@ async def _tool_get_health(args: dict[str, Any]) -> dict[str, Any]:
         if ld in sleep_by_date:
             r["sleep_detail"] = sleep_by_date[ld]
     summary_res["sleep_records"] = compact_sleep_records[:days]
+
+    exercise_records: list[dict[str, Any]] = []
+    try:
+        ex_res = await _call_shealth("/api/v1/records", params={"data_type": "exercise", "limit": 10})
+        ex_items = ex_res.get("items") if isinstance(ex_res, dict) else []
+        if isinstance(ex_items, list):
+            for it in ex_items:
+                if not isinstance(it, dict):
+                    continue
+                ld = str(it.get("local_date") or "").strip()
+                p = it.get("payload") if isinstance(it.get("payload"), dict) else {}
+                sessions = p.get("sessions") if isinstance(p.get("sessions"), list) else []
+                first_s = sessions[0] if sessions and isinstance(sessions[0], dict) else {}
+                dur_sec = first_s.get("duration_sec")
+                if dur_sec is None and it.get("start_time_ms") is not None and it.get("end_time_ms") is not None:
+                    try:
+                        dur_sec = max(0, (float(it["end_time_ms"]) - float(it["start_time_ms"])) / 1000.0)
+                    except Exception:
+                        dur_sec = None
+                dur_min = round(float(dur_sec) / 60.0, 1) if dur_sec is not None else None
+                cal = p.get("calories") if p.get("calories") is not None else first_s.get("calories")
+                exercise_records.append(
+                    {
+                        "local_date": ld,
+                        "start_hhmm": _ms_to_sh_hhmm(it.get("start_time_ms")),
+                        "exercise_type": str(p.get("exercise_type") or first_s.get("exercise_type") or "UNKNOWN"),
+                        "custom_title": str(p.get("custom_title") or first_s.get("custom_title") or ""),
+                        "duration_min": dur_min,
+                        "calories": round(float(cal), 1) if cal is not None else None,
+                    }
+                )
+    except Exception as exc:
+        logger.warning("Fetch exercise raw records failed: %s", exc)
+    summary_res["exercise_records"] = exercise_records[:10]
     return summary_res
 
 
