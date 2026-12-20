@@ -362,6 +362,8 @@ async def _tool_get_health(args: dict[str, Any]) -> dict[str, Any]:
                     "local_date": ld,
                     "bed_start": _ms_to_sh_hhmm(it.get("start_time_ms")),
                     "bed_end": _ms_to_sh_hhmm(it.get("end_time_ms")),
+                    "start_time_ms": it.get("start_time_ms"),
+                    "end_time_ms": it.get("end_time_ms"),
                     "session_duration_min": p.get("session_duration_min"),
                     "actual_sleep_min": actual_min,
                     "sleep_score": p.get("sleep_score"),
@@ -379,6 +381,41 @@ async def _tool_get_health(args: dict[str, Any]) -> dict[str, Any]:
             compact_sleep_records.sort(key=lambda x: x["local_date"], reverse=True)
     except Exception as exc:
         logger.warning("Fetch sleep raw records failed: %s", exc)
+
+    # 拉取最近按小时切分的步数桶，精准计算每晚睡醒后步数（剔除凌晨睡前走回家的步数）
+    if sleep_by_date:
+        try:
+            st_res = await _call_shealth("/api/v1/records", params={"data_type": "steps", "limit": 36})
+            st_items = st_res.get("items") if isinstance(st_res, dict) else []
+            if isinstance(st_items, list):
+                buckets_by_date: dict[str, list[tuple[int, int, int]]] = {}
+                for sit in st_items:
+                    if not isinstance(sit, dict):
+                        continue
+                    sld = str(sit.get("local_date") or "").strip()
+                    b_st = sit.get("start_time_ms")
+                    b_et = sit.get("end_time_ms")
+                    sp = sit.get("payload") if isinstance(sit.get("payload"), dict) else {}
+                    cnt = sp.get("count")
+                    if not sld or b_st is None or b_et is None or cnt is None:
+                        continue
+                    buckets_by_date.setdefault(sld, []).append((int(b_st), int(b_et), int(cnt)))
+                for ld, d in sleep_by_date.items():
+                    s_st = d.get("start_time_ms")
+                    s_et = d.get("end_time_ms")
+                    if s_st is None or s_et is None:
+                        d["steps_after_wake"] = None
+                        continue
+                    s_st_i = int(s_st)
+                    s_et_i = int(s_et)
+                    wake_hour_floor = s_et_i - (s_et_i % 3600000)
+                    saw = 0
+                    for b_st, b_et, cnt in buckets_by_date.get(ld, []):
+                        if b_et > s_et_i and b_st >= wake_hour_floor and b_st >= s_st_i:
+                            saw += cnt
+                    d["steps_after_wake"] = saw
+        except Exception as exc:
+            logger.warning("Fetch hourly steps failed: %s", exc)
 
     for r in rows:
         ld = str(r.get("local_date") or r.get("date") or "").strip()

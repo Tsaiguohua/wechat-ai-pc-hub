@@ -28,6 +28,7 @@ DEFAULT_CONFIG: dict[str, str] = {
     "user_profile": "",
     "sleep_watch_enabled": "1",
     "sleep_last_notified_date": "",
+    "sleep_last_notified_meta": "",
     "heartbeat_slots": "10:30,15:30,21:00",
     "last_heartbeat_slot": "",
 }
@@ -550,6 +551,67 @@ def _fmt_hm(minutes: Any) -> str:
     return f"{m // 60}小时{m % 60}分"
 
 
+def _parse_sleep_meta(raw: str) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _evaluate_sleep_readiness(
+    now_dt: datetime,
+    actual_min: float,
+    end_ms: int | None,
+    steps_after_wake: int | None,
+) -> tuple[bool, str]:
+    """判断睡眠记录是否已稳定且用户大概率已彻底起床，避免半截睡眠/回笼觉误推。"""
+    if steps_after_wake is not None and steps_after_wake >= 150:
+        return True, "steps_after_wake"
+
+    mins_since_end: float | None = None
+    if end_ms is not None:
+        end_dt = datetime.fromtimestamp(float(end_ms) / 1000.0, tz=hub_store.TZ_SH)
+        mins_since_end = max(0.0, (now_dt - end_dt).total_seconds() / 60.0)
+
+    if actual_min >= 330 and mins_since_end is not None and mins_since_end >= 45:
+        return True, "duration_stable"
+
+    if mins_since_end is not None and mins_since_end >= 90 and (now_dt.hour > 9 or (now_dt.hour == 9 and now_dt.minute >= 30)):
+        return True, "time_stable_after_0930"
+
+    if now_dt.hour > 11 or (now_dt.hour == 11 and now_dt.minute >= 30):
+        return True, "fallback_after_1130"
+
+    return False, "waiting_wakeup_confirm"
+
+
+def _is_back_to_sleep_update_due(
+    meta: dict[str, Any],
+    today_str: str,
+    actual_min: float,
+    end_ms: int | None,
+    now_dt: datetime,
+    steps_after_wake: int | None,
+) -> bool:
+    if meta.get("date") != today_str:
+        return False
+    if int(meta.get("updates") or 0) >= 1:
+        return False
+    prev_actual = float(meta.get("actual_min") or 0)
+    prev_end_ms = meta.get("end_ms")
+    delta_min = actual_min - prev_actual
+    end_shift_min = (float(end_ms) - float(prev_end_ms)) / 60000.0 if (end_ms is not None and prev_end_ms is not None) else 0.0
+    significant = (delta_min >= 40) or (end_shift_min >= 45 and delta_min >= 30)
+    if not significant:
+        return False
+    ready, _ = _evaluate_sleep_readiness(now_dt, actual_min, end_ms, steps_after_wake)
+    mins_since_end = max(0.0, (now_dt - datetime.fromtimestamp(float(end_ms) / 1000.0, tz=hub_store.TZ_SH)).total_seconds() / 60.0) if end_ms is not None else 999.0
+    return ready or mins_since_end >= 30
+
+
 async def check_sleep_arrival(
     fetch_health_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
     send_notify_fn: Callable[..., Any] | None = None,
@@ -563,9 +625,13 @@ async def check_sleep_arrival(
 
     now_dt = hub_store.now_sh()
     today_str = now_dt.strftime("%Y-%m-%d")
+    meta = _parse_sleep_meta(cfg.get("sleep_last_notified_meta", ""))
+    already_today = (cfg.get("sleep_last_notified_date") == today_str) or (meta.get("date") == today_str)
 
     if not force_preview:
-        if cfg.get("sleep_last_notified_date") == today_str:
+        if already_today and meta.get("date") == today_str and int(meta.get("updates") or 0) >= 1:
+            return {"status": "already_notified", "date": today_str}
+        if already_today and meta.get("date") != today_str:
             return {"status": "already_notified", "date": today_str}
         if not (6 <= now_dt.hour < 22):
             return {"status": "outside_window"}
@@ -592,6 +658,31 @@ async def check_sleep_arrival(
         actual_min = today_row.get("sleep_total_min")
     if actual_min is None or float(actual_min) < 60:
         return {"status": "not_synced_yet", "date": today_str}
+
+    actual_min_f = float(actual_min)
+    raw_end_ms = detail.get("end_time_ms")
+    end_ms_i = int(raw_end_ms) if raw_end_ms is not None else None
+    raw_saw = detail.get("steps_after_wake")
+    saw_i = int(raw_saw) if raw_saw is not None else None
+
+    is_back_to_sleep_update = False
+    ready_reason = "preview"
+    if not force_preview:
+        if already_today:
+            if not _is_back_to_sleep_update_due(meta, today_str, actual_min_f, end_ms_i, now_dt, saw_i):
+                return {"status": "already_notified", "date": today_str}
+            is_back_to_sleep_update = True
+            ready_reason = "back_to_sleep_update"
+        else:
+            ready, ready_reason = _evaluate_sleep_readiness(now_dt, actual_min_f, end_ms_i, saw_i)
+            if not ready:
+                return {
+                    "status": "waiting_wakeup_confirm",
+                    "date": today_str,
+                    "actual_min": int(round(actual_min_f)),
+                    "steps_after_wake": saw_i,
+                    "reason": ready_reason,
+                }
 
     prev_lines: list[str] = []
     for r in rows:
@@ -624,42 +715,69 @@ async def check_sleep_arrival(
 
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now_dt.weekday()]
     late_hint = "（当前已过上午 11:00，属于午后/晚起同步到达）" if now_dt.hour >= 11 else ""
+    saw_line = f"（醒后步数 {saw_i} 步）" if saw_i is not None else ""
     profile_brief = get_profile()
     profile_ctx = f"用户画像与目标背景（仅用于自然贴合地提一句作息与减脂/增肌相关性，不必逐项复述）：\n{profile_brief[:600]}\n\n" if profile_brief else ""
+    update_ctx = (
+        f"【重要】今早先前曾推送过半截睡眠（当时实际睡着 {_fmt_hm(meta.get('actual_min'))}），现手表已合并回笼觉并更新为最新完整数据。\n"
+        if is_back_to_sleep_update
+        else ""
+    )
     facts = (
-        f"{profile_ctx}"
-        f"今天：{today_str}（{weekday_cn}），当前北京时间 {now_dt.strftime('%H:%M')} {late_hint}\n"
+        f"{profile_ctx}{update_ctx}"
+        f"今天：{today_str}（{weekday_cn}），当前北京时间 {now_dt.strftime('%H:%M')} {late_hint}{saw_line}\n"
         f"原始睡眠条目核对：共 {rec_cnt} 条\n"
         f"- 在床：{bed_range}（约 {_fmt_hm(sess_min)}）\n"
-        f"- 实际睡着：{_fmt_hm(actual_min)}（{int(round(float(actual_min)))} 分钟）\n"
+        f"- 实际睡着：{_fmt_hm(actual_min_f)}（{int(round(actual_min_f))} 分钟）\n"
         f"- 评分：{score if score is not None else '暂无'}\n"
         f"- 阶段：深睡 {deep_m or 0} 分钟 / 浅睡 {light_m or 0} 分钟 / REM {rem_m or 0} 分钟 / 清醒 {awake_m or 0} 分钟\n\n"
         f"近几晚对比：\n" + ("\n".join(prev_lines[:4]) if prev_lines else "（暂无前几晚数据）")
     )
 
-    msg = await _call_deepseek_text(
-        "你是用户的贴心私人助理，刚检测到手机端把昨晚睡眠记录同步到云端。"
-        "请像朋友发微信一样写一段简洁自然、有人情味且数据精确的睡眠复盘（120~200字左右，列出在床起止、实际睡着、评分、各阶段分钟数，并点出一句与前几晚的对比亮点，不废话、不用表格）。",
-        facts,
-        max_tokens=360,
-        temperature=0.35,
-    )
+    if is_back_to_sleep_update:
+        sys_prompt = (
+            "你是用户的贴心私人助理，检测到用户早上醒来后又睡了回笼觉，手表已把睡眠记录合并更新。"
+            "请像朋友发微信一样写一段简短自然的「回笼觉更新」（90~150字左右，列出合并后的在床起止、实际睡着、评分和各阶段分钟数，并点出相比今早初版多了多少分钟）。"
+        )
+        notify_title = "🌙 回笼觉睡眠更新"
+    else:
+        sys_prompt = (
+            "你是用户的贴心私人助理，刚检测到手机端把昨晚睡眠记录同步到云端。"
+            "请像朋友发微信一样写一段简洁自然、有人情味且数据精确的睡眠复盘（120~200字左右，列出在床起止、实际睡着、评分、各阶段分钟数，并点出一句与前几晚的对比亮点，不废话、不用表格）。"
+        )
+        notify_title = "🌙 昨晚睡眠同步复盘"
+
+    msg = await _call_deepseek_text(sys_prompt, facts, max_tokens=360, temperature=0.35)
     if not msg:
+        prefix = "回笼觉合并更新" if is_back_to_sleep_update else "昨晚睡眠记录刚刚同步到了"
         msg = (
-            f"昨晚睡眠记录刚刚同步到了（{today_str}，共 {rec_cnt} 条）：\n"
+            f"{prefix}（{today_str}，共 {rec_cnt} 条）：\n"
             f"- 在床：{bed_range}，约 {_fmt_hm(sess_min)}\n"
-            f"- 实际睡着：{_fmt_hm(actual_min)}" + (f"，评分 {score}" if score is not None else "") + "\n"
+            f"- 实际睡着：{_fmt_hm(actual_min_f)}" + (f"，评分 {score}" if score is not None else "") + "\n"
             f"- 深睡 {deep_m or 0} 分 / 浅睡 {light_m or 0} 分 / REM {rem_m or 0} 分 / 清醒 {awake_m or 0} 分"
         )
 
     if force_preview:
         return {"status": "preview", "date": today_str, "message": msg, "facts": facts}
 
+    new_meta = {
+        "date": today_str,
+        "end_ms": end_ms_i,
+        "actual_min": int(round(actual_min_f)),
+        "updates": 1 if is_back_to_sleep_update else 0,
+    }
     _set_cfg("sleep_last_notified_date", today_str)
+    _set_cfg("sleep_last_notified_meta", json.dumps(new_meta, ensure_ascii=False))
     if send_notify_fn is not None:
-        await asyncio.to_thread(send_notify_fn, "🌙 昨晚睡眠同步复盘", msg)
-    record_event(f"sleep:{today_str}", "sleep", f"{bed_range} | 实际{_fmt_hm(actual_min)} | 评分{score}")
-    return {"status": "notified", "date": today_str, "message": msg}
+        await asyncio.to_thread(send_notify_fn, notify_title, msg)
+    ev_key = f"sleep:{today_str}:upd1" if is_back_to_sleep_update else f"sleep:{today_str}"
+    record_event(ev_key, "sleep", f"{bed_range} | 实际{_fmt_hm(actual_min_f)} | 评分{score}")
+    return {
+        "status": "updated" if is_back_to_sleep_update else "notified",
+        "date": today_str,
+        "reason": ready_reason,
+        "message": msg,
+    }
 
 
 def _hhmm_to_minutes(hhmm: str) -> int | None:
