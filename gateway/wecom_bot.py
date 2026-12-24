@@ -75,8 +75,8 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
 可用工具：
 1. web_search / fetch_webpage：搜国内外新闻与技术资料、读取公开网页正文（新闻设 topic='news'，回复简附来源）。
 2. get_server_and_pc_status / get_health_summary：查阿里云/电脑状态及三星健康睡眠步数。
-3. create_memo / list_memos / archive_memos / list_blog_articles / publish_blog_article：随手记与博客发布（与 /memos/ 及 Muse 互通；未说直接发布时 article 默认 draft；口语说记一下时整理并加 #标签 调 create_memo）。
-4. search_knowledge_base / read_kb_page：查 5 套专业知识库和文章。
+3. create_memo / list_memos / archive_memos / list_blog_articles / publish_blog_article：随手记与博客发布（与 /memos/ 及 Muse 互通；create_memo 默认必须用 visibility='public' 才能在网站 /memos/ 看到，仅当用户明确要求私密时才用 private；未说直接发布时 article 默认 draft；口语说记一下时整理并加 #标签 调 create_memo）。
+4. search_knowledge_base / read_kb_page：查 6 套专业知识库和文章。
 5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件发回微信；pc_screenshot_to_wechat 实时桌面截屏并可看图解错；pc_lock_screen 一键锁屏；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
 6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
 7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
@@ -91,7 +91,7 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "get_server_and_pc_status", "description": "查阿里云服务与电脑CPU/内存/GPU/磁盘", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "get_health_summary", "description": "查最近N天三星健康睡眠/步数/心率/血氧", "parameters": {"type": "object", "properties": {"days": {"type": "integer", "minimum": 1, "maximum": 14, "default": 2}}, "required": []}}},
-    {"type": "function", "function": {"name": "create_memo", "description": "保存随手记（可带#标签）", "parameters": {"type": "object", "properties": {"content": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "visibility": {"type": "string", "enum": ["public", "private"], "default": "public"}}, "required": ["content"]}}},
+    {"type": "function", "function": {"name": "create_memo", "description": "保存随手记到网站/memos/（默认必须用public才能在网页看到，仅用户明确要求私密时用private）", "parameters": {"type": "object", "properties": {"content": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "visibility": {"type": "string", "enum": ["public", "private"], "default": "public"}}, "required": ["content"]}}},
     {"type": "function", "function": {"name": "list_memos", "description": "查随手记列表", "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": ["inbox", "archived", "all"], "default": "inbox"}, "days": {"type": "integer", "minimum": 1, "maximum": 365}, "q": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15}}, "required": []}}},
     {"type": "function", "function": {"name": "archive_memos", "description": "批量归档随手记并关联文章slug", "parameters": {"type": "object", "properties": {"memo_ids": {"type": "array", "items": {"type": "integer"}}, "linked_article_slug": {"type": "string"}}, "required": ["memo_ids"]}}},
     {"type": "function", "function": {"name": "list_blog_articles", "description": "列博客已发布文章与草稿", "parameters": {"type": "object", "properties": {}, "required": []}}},
