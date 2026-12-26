@@ -478,6 +478,11 @@ async def pc_lock():
     return await _forward_to_pc("POST", "/api/v1/pc/lock", timeout=10.0)
 
 
+@app.post("/api/v1/pc/restart_tailremote", dependencies=[Depends(verify_gateway_key)], summary="重启 Windows 电脑 TailRemote 远控服务以自救恢复")
+async def pc_restart_tailremote():
+    return await _forward_to_pc("POST", "/api/v1/pc/restart_tailremote", timeout=25.0)
+
+
 @app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_gateway_key)], summary="将微信接收或外部文件安全存入 Windows D:\\Inbox")
 async def files_upload_inbox(req: UploadInboxRequest):
     return await _forward_to_pc("POST", "/api/v1/files/upload_inbox", payload=req.model_dump(), timeout=90.0)

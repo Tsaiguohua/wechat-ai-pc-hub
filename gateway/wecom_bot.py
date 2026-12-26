@@ -46,7 +46,7 @@ def _get_active_user() -> str:
 
 HELP_TEXT = """【0费用秒回（不花余额）】
 - 状态 / 睡眠 / 健康 / 日志
-- 截屏 / 锁屏（一键看电脑桌面原图或立即锁屏）
+- 截屏 / 锁屏 / 重启远控（一键看桌面原图、锁屏或重启 TailRemote 自救）
 - 存到电脑（把刚发给助理的微信文件存入 D:\\Inbox）
 - 帮助 / 重置对话（清空多轮上下文，保留长期记忆）
 - 帮我随手记一下 内容（直接上站且与Muse互通）
@@ -82,7 +82,7 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
      - **随手记 (`create_memo`)**：必须自动提炼 2~5 个精准标签，既写在首行标题后（例如 `矩阵乘法与 Peak Performance 笔记 #矩阵乘法 #性能优化 #C++ #Cache`），又以不带 `#` 的数组传入 `tags` 参数（`tags` 必填）；正文对齐随手记卡片风格，**不要使用 `#` / `##` / `###` 标题语法**，改用首行标题 + `**1. 小节名**` + `- ` 列表 + `>` 重点引用 + 表格 + 带语言标签的代码块（如 ```cpp / ```python / ```bash）。
      - **技术文章 (`publish_blog_article`)**：使用与知识库一致的完整 Markdown（可使用 `##`/`###` 目录标题、`**加粗**`、`- ` 列表、`>` 重点引用、表格、带语言标签的代码块）。
 4. search_knowledge_base / read_kb_page：查 6 套专业知识库和文章。
-5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件发回微信；pc_screenshot_to_wechat 实时桌面截屏并可看图解错；pc_lock_screen 一键锁屏；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
+5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件发回微信；pc_screenshot_to_wechat 实时桌面截屏并可看图解错；pc_lock_screen 一键锁屏；pc_restart_tailremote 重启 TailRemote 远控服务自救；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
 6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
 7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
 
@@ -121,6 +121,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "pc_send_file_to_wechat", "description": "提取电脑<=20MB文件并直接发到微信", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "pc_screenshot_to_wechat", "description": "截取电脑桌面画面发到微信(可附带视觉看图分析)", "parameters": {"type": "object", "properties": {"all_screens": {"type": "boolean", "default": False}, "analyze": {"type": "boolean", "default": False}}, "required": []}}},
     {"type": "function", "function": {"name": "pc_lock_screen", "description": "立即锁定Windows电脑屏幕", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_restart_tailremote", "description": "重启Windows电脑上的TailRemote远控服务并检查7443端口监听(远控卡死时自救)", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_save_recent_wechat_file", "description": "把用户最近发给微信的文件保存到电脑D:\\Inbox", "parameters": {"type": "object", "properties": {"target_dir": {"type": "string", "default": "D:\\Inbox"}, "custom_filename": {"type": "string", "default": ""}}, "required": []}}},
     {"type": "function", "function": {"name": "manage_schedule", "description": "创建/查看/停用/删除定时提醒与定时任务", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete", "pause", "resume"]}, "title": {"type": "string"}, "schedule_type": {"type": "string", "enum": ["once", "daily", "weekly"]}, "action_type": {"type": "string", "enum": ["reminder", "fast_cmd", "ai_prompt"], "default": "reminder"}, "payload": {"type": "string", "description": "reminder写提醒正文; fast_cmd写状态/睡眠/日志; ai_prompt写提示词"}, "delay_minutes": {"type": "number"}, "run_at": {"type": "string", "description": "YYYY-MM-DD HH:MM 或 HH:MM"}, "time_of_day": {"type": "string", "description": "HH:MM"}, "weekdays": {"type": "string", "description": "1-7逗号分隔"}, "job_id": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_memory", "description": "保存/查看/删除用户长期个人记忆", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete"]}, "content": {"type": "string"}, "category": {"type": "string", "default": "general"}, "mem_id": {"type": "integer"}, "keyword": {"type": "string"}}, "required": ["action"]}}},
@@ -565,6 +566,10 @@ async def _tool_pc_lock_screen(_: dict[str, Any]) -> dict[str, Any]:
     return await _call_pc_local_gateway("POST", "/api/v1/pc/lock")
 
 
+async def _tool_pc_restart_tailremote(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("POST", "/api/v1/pc/restart_tailremote")
+
+
 async def _tool_pc_save_recent_wechat_file(args: dict[str, Any]) -> dict[str, Any]:
     uid = _get_active_user()
     cached = await asyncio.to_thread(file_parser.load_latest_inbox_file, uid)
@@ -767,6 +772,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "pc_send_file_to_wechat": _tool_pc_send_file_to_wechat,
     "pc_screenshot_to_wechat": _tool_pc_screenshot_to_wechat,
     "pc_lock_screen": _tool_pc_lock_screen,
+    "pc_restart_tailremote": _tool_pc_restart_tailremote,
     "pc_save_recent_wechat_file": _tool_pc_save_recent_wechat_file,
     "manage_schedule": _tool_manage_schedule,
     "manage_memory": _tool_manage_memory,
@@ -785,6 +791,7 @@ _FAST_LOG_PHRASES = {"日志", "看日志", "操作日志", "最近日志"}
 _FAST_JOBS_PHRASES = {"任务", "定时任务", "查看任务", "提醒列表"}
 _FAST_SCREENSHOT_PHRASES = {"截屏", "截图", "电脑截屏", "电脑截图", "看屏幕", "看电脑屏幕"}
 _FAST_LOCK_PHRASES = {"锁屏", "锁定电脑", "一键锁屏", "电脑锁屏"}
+_FAST_RESTART_REMOTE_PHRASES = {"重启远控", "重启远程", "重启远控服务", "重启TailRemote", "重启tailremote"}
 _FAST_SAVE_INBOX_PHRASES = {"存到电脑", "保存到电脑", "存电脑", "存进电脑"}
 _FAST_MEMORY_PHRASES = {"记忆", "我的记忆", "查看记忆", "长期记忆"}
 _FAST_TODO_PHRASES = {"待办", "我的待办", "查看待办", "待办清单"}
@@ -895,12 +902,21 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
         if not srv.get("pc_online"):
             return f"{srv_line}\n电脑端：当前不在线或处于睡眠状态"
         drives = " ".join(f"{x['drive']}{x['free_gb']}G" for x in pc.get("disks", []))
+        tr = pc.get("tailremote") or {}
+        if tr:
+            if tr.get("service_status") == "running" and tr.get("port_7443_listening"):
+                tr_line = "远控 TailRemote：运行中（7443 监听正常）✅"
+            else:
+                tr_line = f"远控 TailRemote：异常 ⚠️（服务={tr.get('service_status', 'unknown')}，7443={tr.get('port_7443_listening', False)}，可发「重启远控」自救）"
+        else:
+            tr_line = "远控 TailRemote：未上报"
         return (
             f"{srv_line}\n"
             f"电脑端：在线 ✅\n"
             f"CPU：{pc.get('cpu_percent')}% | 内存已用：{pc.get('memory', {}).get('used_percent')}%\n"
             f"显卡：{pc.get('gpu')}\n"
-            f"磁盘余量：{drives}"
+            f"磁盘余量：{drives}\n"
+            f"{tr_line}"
         )
 
     if clean in _FAST_HEALTH_PHRASES:
@@ -926,6 +942,14 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
         if res.get("locked"):
             return "已远程锁定 Windows 电脑屏幕（0 Token）🔒。"
         return f"锁屏失败或电脑不在线：{res.get('detail') or res}"
+
+    if clean in _FAST_RESTART_REMOTE_PHRASES:
+        res = await _tool_pc_restart_tailremote({})
+        if res.get("restarted"):
+            return "已重启 TailRemote 远控服务，7443 端口监听正常（0 Token）✅"
+        if res.get("status") == "permission_required":
+            return f"暂缺启停 TailRemote 权限：{res.get('detail')}"
+        return f"重启远控失败或电脑不在线：{res.get('detail') or res}"
 
     if clean in _FAST_SAVE_INBOX_PHRASES:
         ctx_tok = _CURRENT_USER_ID.set(user_id)

@@ -60,7 +60,7 @@ app = FastAPI(
 
 
 def _get_allowed_ips() -> set[str]:
-    raw = os.getenv("ALLOWED_CLIENT_IPS", "127.0.0.1,::1,100.64.0.2")
+    raw = os.getenv("ALLOWED_CLIENT_IPS", "127.0.0.1,::1,100.118.255.108")
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
@@ -663,6 +663,7 @@ def pc_status() -> dict[str, Any]:
         "disks": disks,
         "battery": battery_info,
         "gpu": gpu_info,
+        "tailremote": _inspect_tailremote_status(),
         "top_memory_processes": top_procs,
     }
 
@@ -691,12 +692,107 @@ def pc_screenshot(req: ScreenshotRequest, request: Request):
     )
 
 
+def _inspect_tailremote_status() -> dict[str, Any]:
+    svc_status = "unknown"
+    try:
+        svc = psutil.win_service_get("TailRemote")
+        svc_status = str(svc.status() or "unknown").lower()
+    except psutil.NoSuchProcess:
+        svc_status = "not_found"
+    except Exception:
+        svc_status = "unknown"
+
+    port_listening = False
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == 7443:
+                port_listening = True
+                break
+    except Exception:
+        port_listening = False
+
+    return {
+        "service_status": svc_status,
+        "port_7443_listening": port_listening,
+    }
+
+
 @app.post("/api/v1/pc/lock", dependencies=[Depends(verify_agent_secret)])
 def pc_lock(request: Request):
     client_ip = request.client.host if request.client else ""
     ok = _lock_workstation_os()
     log_audit("pc.lock", "L1", "executed" if ok else "failed", ["WorkStation"], f"远程锁定 Windows 屏幕 (ok={ok})", client_ip)
     return {"status": "ok" if ok else "error", "locked": ok}
+
+
+@app.post("/api/v1/pc/restart_tailremote", dependencies=[Depends(verify_agent_secret)])
+def pc_restart_tailremote(request: Request):
+    client_ip = request.client.host if request.client else ""
+    before = _inspect_tailremote_status()
+    if before["service_status"] == "not_found":
+        detail = "未检测到名为 TailRemote 的 Windows 服务。"
+        log_audit("pc.restart_tailremote", "L1", "failed", ["TailRemote"], detail, client_ip)
+        return {"status": "error", "restarted": False, "detail": detail, "tailremote": before}
+
+    def _run_sc(action: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["sc.exe", action, "TailRemote"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+
+    def _is_access_denied(proc: subprocess.CompletedProcess[str]) -> bool:
+        out = f"{proc.stdout}\n{proc.stderr}".lower()
+        return proc.returncode == 5 or "error 5" in out or "access is denied" in out or "拒绝访问" in out
+
+    stop_res = _run_sc("stop")
+    if _is_access_denied(stop_res):
+        detail = (
+            "当前普通用户权限不足，请以管理员身份运行一次 "
+            r"D:\StudySoftwares\MusePcAgent\setup-tailremote-recovery.ps1 "
+            "启用崩溃自愈与远控重启授权。"
+        )
+        log_audit("pc.restart_tailremote", "L1", "permission_required", ["TailRemote"], detail, client_ip)
+        return {"status": "permission_required", "restarted": False, "detail": detail, "tailremote": _inspect_tailremote_status()}
+
+    # 等待服务停止（最多 6 秒；返回码 1062 表示服务本来就未运行）
+    if stop_res.returncode not in (0, 1062):
+        time.sleep(0.5)
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        st = _inspect_tailremote_status()
+        if st["service_status"] in ("stopped", "not_found"):
+            break
+        time.sleep(0.4)
+
+    start_res = _run_sc("start")
+    if _is_access_denied(start_res):
+        detail = (
+            "当前普通用户权限不足，请以管理员身份运行一次 "
+            r"D:\StudySoftwares\MusePcAgent\setup-tailremote-recovery.ps1 "
+            "启用崩溃自愈与远控重启授权。"
+        )
+        log_audit("pc.restart_tailremote", "L1", "permission_required", ["TailRemote"], detail, client_ip)
+        return {"status": "permission_required", "restarted": False, "detail": detail, "tailremote": _inspect_tailremote_status()}
+
+    deadline = time.monotonic() + 8.0
+    after = _inspect_tailremote_status()
+    while time.monotonic() < deadline:
+        after = _inspect_tailremote_status()
+        if after["service_status"] == "running" and after["port_7443_listening"]:
+            break
+        time.sleep(0.5)
+
+    ok = after["service_status"] == "running" and after["port_7443_listening"]
+    detail = (
+        "TailRemote 服务已重启并恢复 7443 端口监听。"
+        if ok
+        else f"已执行重启，但当前状态仍为 {after['service_status']}（7443 监听={after['port_7443_listening']}），start_rc={start_res.returncode}。"
+    )
+    log_audit("pc.restart_tailremote", "L1", "executed" if ok else "failed", ["TailRemote"], detail, client_ip)
+    return {"status": "ok" if ok else "error", "restarted": ok, "tailremote": after, "detail": detail}
 
 
 @app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_agent_secret)])
