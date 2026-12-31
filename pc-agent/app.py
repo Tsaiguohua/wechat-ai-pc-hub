@@ -12,9 +12,11 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
+import uuid
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -30,20 +32,30 @@ from pydantic import BaseModel, Field
 
 from policy import PolicyDecision, evaluate_command, evaluate_path_operation, normalize_path
 from storage import (
+    create_agent_dispatch,
+    create_background_task,
     create_file_backup,
     create_pending_approval,
+    get_agent_dispatch,
+    get_background_task,
     get_backup_record,
     get_data_dir,
     get_latest_backup_record,
+    get_latest_pending_dispatch,
     get_pending_approval,
     init_db,
+    list_background_tasks,
     list_pending_approvals,
+    list_pending_dispatches,
     list_recent_audit,
     list_recent_backups,
     log_audit,
     mark_approval_status,
+    mark_stale_running_tasks_on_startup,
+    resolve_agent_dispatch,
     save_command_log,
     soft_delete_to_trash,
+    update_background_task,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -53,6 +65,7 @@ load_dotenv(BASE_DIR / ".env")
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     init_db()
+    mark_stale_running_tasks_on_startup()
     yield
 
 
@@ -65,7 +78,7 @@ app = FastAPI(
 
 
 def _get_allowed_ips() -> set[str]:
-    raw = os.getenv("ALLOWED_CLIENT_IPS", "127.0.0.1,::1,100.118.255.108")
+    raw = os.getenv("ALLOWED_CLIENT_IPS", "127.0.0.1,::1,100.64.0.2")
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
@@ -196,6 +209,33 @@ class RunCommandRequest(BaseModel):
 class ConfirmApprovalRequest(BaseModel):
     request_id: str = Field(..., description="L2 拦截单号，如 REQ-1234ABCD")
     totp_code: str = Field(..., min_length=6, max_length=10, description="手机 Authenticator 6 位动态验证码")
+
+
+class StartTaskRequest(BaseModel):
+    command: str = Field(..., min_length=1, description="要在后台异步执行的 PowerShell 或 CMD 命令")
+    cwd: str = Field(..., min_length=1, description="工作目录绝对路径或路径别名")
+    title: str = Field(default="", max_length=120, description="任务标题（便于进度查询与通知）")
+    shell: Literal["powershell", "cmd"] = Field(default="powershell")
+    timeout_seconds: int = Field(default=1800, ge=10, le=7200)
+    notify_wechat: bool = Field(default=True, description="任务结束后是否自动推送微信通知")
+
+
+class AntigravityProposeRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120, description="准备交给 Antigravity 的任务标题")
+    cwd: str = Field(..., min_length=1, description="项目工作目录绝对路径或路径别名")
+    prompt: str = Field(..., min_length=1, max_length=8000, description="交给 Antigravity 的清晰任务指令")
+    model: str = Field(default="", max_length=80, description="可选：指定 agy 模型名")
+    effort: str = Field(default="", max_length=32, description="可选：推理强度 low/medium/high/xhigh/max")
+    reason: str = Field(default="", max_length=400, description="建议交给 Antigravity 的原因")
+
+
+class AntigravityConfirmRequest(BaseModel):
+    dispatch_id: str = Field(default="", max_length=40, description="待确认派活单号 AGY-XXXXXXXX（为空则取最新一条）")
+    user_confirmed: bool = Field(default=False, description="必须明确为 true，表示用户已亲自确认交给 Antigravity")
+
+
+class AntigravityCancelRequest(BaseModel):
+    dispatch_id: str = Field(default="", max_length=40, description="待取消派活单号 AGY-XXXXXXXX（为空则取消最新一条）")
 
 
 # -------------------- 工具辅助 --------------------
@@ -591,6 +631,472 @@ def _lock_workstation_os() -> bool:
     return bool(ctypes.windll.user32.LockWorkStation())
 
 
+# -------------------- 异步后台长任务 & Antigravity 官方 CLI 调度 --------------------
+
+_ACTIVE_TASKS_LOCK = threading.Lock()
+_ACTIVE_TASK_PROCS: dict[str, subprocess.Popen[Any]] = {}
+_STOPPED_TASK_IDS: set[str] = set()
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _read_log_tail(log_path: str, tail_lines: int = 35, max_chars: int = 4000) -> str:
+    if not log_path:
+        return ""
+    p = Path(log_path)
+    if not p.exists() or not p.is_file():
+        return ""
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()
+    sliced = "\n".join(lines[-max(1, min(int(tail_lines), 200)):])
+    if len(sliced) > max_chars:
+        sliced = "... [前面内容已省略]\n" + sliced[-max_chars:]
+    return sliced
+
+
+def _terminate_proc_tree(pid: Optional[int]) -> bool:
+    if not pid:
+        return False
+    killed = False
+    try:
+        parent = psutil.Process(int(pid))
+        children = parent.children(recursive=True)
+        for ch in children:
+            try:
+                ch.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        try:
+            parent.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        gone, alive = psutil.wait_procs(children + [parent], timeout=3.0)
+        killed = bool(gone)
+        for p in alive:
+            try:
+                p.kill()
+                killed = True
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return killed or not parent.is_running()
+    except psutil.NoSuchProcess:
+        return False
+    except Exception:
+        return False
+
+
+def _exec_start_task(params: dict[str, Any]) -> dict[str, Any]:
+    command = str(params["command"]).strip()
+    cwd_path = normalize_path(str(params["cwd"]))
+    if not cwd_path.exists() or not cwd_path.is_dir():
+        raise HTTPException(status_code=404, detail=f"工作目录不存在: {cwd_path}")
+    shell_type = str(params.get("shell") or "powershell").lower()
+    timeout_seconds = max(10, min(int(params.get("timeout_seconds") or 1800), 7200))
+    notify_wechat = bool(params.get("notify_wechat", True))
+    title = (str(params.get("title") or "").strip() or command[:48]).strip()
+
+    task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
+    logs_dir = get_data_dir() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / f"task_{task_id}.log"
+
+    if shell_type == "cmd":
+        cmd_argv = ["cmd.exe", "/c", command]
+    else:
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"{command}"
+        )
+        cmd_argv = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            ps_script,
+        ]
+
+    header = (
+        f"TaskID: {task_id}\n"
+        f"Kind: shell\n"
+        f"Title: {title}\n"
+        f"CWD: {cwd_path}\n"
+        f"Shell: {shell_type}\n"
+        f"Command: {command}\n"
+        f"StartedAt: {datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')}\n"
+        f"{'=' * 60}\n"
+    )
+    log_path.write_text(header, encoding="utf-8", errors="replace")
+
+    proc = subprocess.Popen(
+        cmd_argv,
+        cwd=str(cwd_path),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    started_mono = time.monotonic()
+    create_background_task(
+        task_id=task_id,
+        kind="shell",
+        title=title,
+        cwd=str(cwd_path),
+        command=command,
+        pid=proc.pid,
+        log_path=str(log_path),
+        notify_wechat=notify_wechat,
+    )
+    with _ACTIVE_TASKS_LOCK:
+        _ACTIVE_TASK_PROCS[task_id] = proc
+
+    def _watch_shell_task() -> None:
+        timed_out = False
+
+        def _on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            _terminate_proc_tree(proc.pid)
+
+        timer = threading.Timer(float(timeout_seconds), _on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        lf.write(line)
+                        lf.flush()
+            proc.wait(timeout=15)
+        except Exception as exc:
+            try:
+                with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                    lf.write(f"\n[MusePcAgent 监控异常] {exc}\n")
+            except OSError:
+                pass
+        finally:
+            timer.cancel()
+            with _ACTIVE_TASKS_LOCK:
+                _ACTIVE_TASK_PROCS.pop(task_id, None)
+                stopped_by_user = task_id in _STOPPED_TASK_IDS
+                _STOPPED_TASK_IDS.discard(task_id)
+
+        duration_sec = round(time.monotonic() - started_mono, 2)
+        rc = proc.returncode
+        if stopped_by_user:
+            status = "stopped"
+        elif timed_out:
+            status = "timeout"
+        elif rc == 0:
+            status = "succeeded"
+        else:
+            status = "failed"
+
+        tail = _read_log_tail(str(log_path), tail_lines=25, max_chars=1200)
+        finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        update_background_task(
+            task_id,
+            status=status,
+            returncode=rc,
+            finished_at=finished_at,
+            duration_sec=duration_sec,
+            summary=tail,
+        )
+        if notify_wechat and status != "stopped":
+            status_cn = {
+                "succeeded": "✅ 已完成",
+                "failed": "❌ 执行失败",
+                "timeout": "⏰ 执行超时",
+            }.get(status, status)
+            msg = (
+                f"任务单号：{task_id}\n"
+                f"标题：{title}\n"
+                f"目录：{cwd_path}\n"
+                f"状态：{status_cn}（Exit={rc}，耗时 {duration_sec:.1f}s）\n"
+                f"--- 最近输出 ---\n{tail or '（无输出）'}"
+            )
+            _push_wechat_notification(f"后台任务 {status_cn}｜{title[:28]}", msg)
+
+    t = threading.Thread(target=_watch_shell_task, name=f"task-{task_id}", daemon=True)
+    t.start()
+
+    return {
+        "status": "running",
+        "task_id": task_id,
+        "kind": "shell",
+        "title": title,
+        "cwd": str(cwd_path),
+        "pid": proc.pid,
+        "log_path": str(log_path),
+        "notify_wechat": notify_wechat,
+    }
+
+
+def _find_agy_exe() -> Optional[str]:
+    env_p = os.getenv("ANTIGRAVITY_CLI_PATH", "").strip()
+    if env_p:
+        exp = Path(os.path.expandvars(env_p))
+        if exp.exists():
+            return str(exp)
+    default_p = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+    if default_p.exists():
+        return str(default_p)
+    return shutil.which("agy") or shutil.which("agy.exe")
+
+
+def _inspect_antigravity_status() -> dict[str, Any]:
+    exe = _find_agy_exe()
+    if not exe:
+        return {
+            "installed": False,
+            "exe_path": "",
+            "version": "",
+            "logged_in": False,
+            "setup_hint": "请在本机 PowerShell 执行: irm https://antigravity.google/cli/install.ps1 | iex ，然后执行 agy login 登录。",
+        }
+    version = ""
+    try:
+        vr = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        version = (vr.stdout or vr.stderr or "").strip().splitlines()[0][:80] if (vr.stdout or vr.stderr) else ""
+    except Exception:
+        version = ""
+
+    logged_in = False
+    login_detail = ""
+    try:
+        lr = subprocess.run(
+            [exe, "login", "--status"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        logged_in = lr.returncode == 0
+        login_detail = (lr.stdout or lr.stderr or "").strip()[:200]
+    except Exception as exc:
+        login_detail = str(exc)
+
+    return {
+        "installed": True,
+        "exe_path": exe,
+        "version": version,
+        "logged_in": logged_in,
+        "login_detail": login_detail,
+        "setup_hint": "" if logged_in else "请在电脑终端执行一次: agy login 完成 Google 账号授权后再确认派活。",
+    }
+
+
+def _launch_antigravity_task(dispatch: dict[str, Any]) -> dict[str, Any]:
+    exe = _find_agy_exe()
+    if not exe:
+        raise RuntimeError("未找到官方 agy CLI")
+    cwd_path = normalize_path(dispatch["cwd"])
+    timeout_min_raw = os.getenv("ANTIGRAVITY_TIMEOUT_MINUTES", "20").strip()
+    try:
+        timeout_min = max(2, min(int(timeout_min_raw), 120))
+    except ValueError:
+        timeout_min = 20
+
+    task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
+    logs_dir = get_data_dir() / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / f"task_{task_id}.log"
+    out_json_path = logs_dir / f"agy_{task_id}_out.json"
+
+    cmd_argv = [
+        exe,
+        "-p",
+        dispatch["prompt"],
+        "--output-format",
+        "json",
+        "--print-timeout",
+        f"{timeout_min}m",
+    ]
+    model = (dispatch.get("model") or os.getenv("ANTIGRAVITY_DEFAULT_MODEL", "")).strip()
+    effort = (dispatch.get("effort") or os.getenv("ANTIGRAVITY_DEFAULT_EFFORT", "")).strip()
+    mode = os.getenv("ANTIGRAVITY_MODE", "").strip()
+    if model:
+        cmd_argv.extend(["--model", model])
+    if effort:
+        cmd_argv.extend(["--effort", effort])
+    if mode:
+        cmd_argv.extend(["--mode", mode])
+
+    header = (
+        f"TaskID: {task_id}\n"
+        f"DispatchID: {dispatch['dispatch_id']}\n"
+        f"Kind: antigravity\n"
+        f"Title: {dispatch['title']}\n"
+        f"CWD: {cwd_path}\n"
+        f"StartedAt: {datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')}\n"
+        f"Prompt: {dispatch['prompt']}\n"
+        f"{'=' * 60}\n[STDERR]\n"
+    )
+    log_path.write_text(header, encoding="utf-8", errors="replace")
+
+    stdout_fh = open(out_json_path, "w", encoding="utf-8", errors="replace")
+    stderr_fh = open(log_path, "a", encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.Popen(
+            cmd_argv,
+            cwd=str(cwd_path),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_fh,
+            stderr=stderr_fh,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except Exception:
+        stdout_fh.close()
+        stderr_fh.close()
+        raise
+
+    started_mono = time.monotonic()
+    create_background_task(
+        task_id=task_id,
+        kind="antigravity",
+        title=dispatch["title"],
+        cwd=str(cwd_path),
+        command=f"agy -p ({dispatch['dispatch_id']})",
+        pid=proc.pid,
+        log_path=str(log_path),
+        notify_wechat=True,
+    )
+    with _ACTIVE_TASKS_LOCK:
+        _ACTIVE_TASK_PROCS[task_id] = proc
+
+    def _watch_agy_task() -> None:
+        timed_out = False
+
+        def _on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            _terminate_proc_tree(proc.pid)
+
+        timer = threading.Timer(float(timeout_min * 60 + 60), _on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            proc.wait()
+        finally:
+            timer.cancel()
+            try:
+                stdout_fh.close()
+            except OSError:
+                pass
+            try:
+                stderr_fh.close()
+            except OSError:
+                pass
+            with _ACTIVE_TASKS_LOCK:
+                _ACTIVE_TASK_PROCS.pop(task_id, None)
+                stopped_by_user = task_id in _STOPPED_TASK_IDS
+                _STOPPED_TASK_IDS.discard(task_id)
+
+        duration_sec = round(time.monotonic() - started_mono, 2)
+        rc = proc.returncode
+        raw_out = ""
+        try:
+            if out_json_path.exists():
+                raw_out = out_json_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            raw_out = ""
+
+        conv_id = ""
+        agy_status = ""
+        response_text = ""
+        err_text = ""
+        parsed_ok = False
+        if raw_out:
+            try:
+                env_obj = json.loads(raw_out)
+                if isinstance(env_obj, dict):
+                    parsed_ok = True
+                    conv_id = str(env_obj.get("conversation_id") or "")
+                    agy_status = str(env_obj.get("status") or "").upper()
+                    response_text = str(env_obj.get("response") or "").strip()
+                    err_text = str(env_obj.get("error") or "").strip()
+            except Exception:
+                response_text = raw_out
+
+        if stopped_by_user:
+            final_status = "stopped"
+        elif timed_out:
+            final_status = "timeout"
+        elif parsed_ok:
+            final_status = "succeeded" if (rc == 0 and agy_status == "SUCCESS") else "failed"
+        else:
+            final_status = "succeeded" if rc == 0 else "failed"
+
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                lf.write(f"\n{'=' * 60}\n[ANTIGRAVITY RESULT]\n")
+                lf.write(f"Status: {final_status} (agy_status={agy_status or 'n/a'}, exit={rc}, conv_id={conv_id})\n")
+                if err_text:
+                    lf.write(f"Error: {err_text}\n")
+                if response_text:
+                    lf.write(f"\n{response_text}\n")
+        except OSError:
+            pass
+
+        summary_src = response_text or err_text or _read_log_tail(str(log_path), tail_lines=20, max_chars=1200)
+        summary_short = summary_src[:1200]
+        finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        update_background_task(
+            task_id,
+            status=final_status,
+            returncode=rc,
+            finished_at=finished_at,
+            duration_sec=duration_sec,
+            summary=summary_short,
+            conversation_id=conv_id,
+        )
+        if final_status != "stopped":
+            status_cn = {
+                "succeeded": "✅ 已完成",
+                "failed": "❌ 执行失败",
+                "timeout": "⏰ 执行超时",
+            }.get(final_status, final_status)
+            conv_line = f"\n会话 ID：{conv_id}" if conv_id else ""
+            msg = (
+                f"派活单：{dispatch['dispatch_id']}（任务 {task_id}）\n"
+                f"项目目录：{cwd_path}\n"
+                f"状态：{status_cn}（耗时 {duration_sec:.1f}s）{conv_line}\n"
+                f"--- 结果摘要 ---\n{summary_short or '（无文本输出，可发「任务日志 ' + task_id + '」查看详情）'}"
+            )
+            _push_wechat_notification(f"Antigravity {status_cn}｜{dispatch['title'][:24]}", msg)
+
+    t = threading.Thread(target=_watch_agy_task, name=f"agy-{task_id}", daemon=True)
+    t.start()
+
+    return {
+        "status": "running",
+        "dispatch_id": dispatch["dispatch_id"],
+        "task_id": task_id,
+        "title": dispatch["title"],
+        "cwd": str(cwd_path),
+        "pid": proc.pid,
+        "log_path": str(log_path),
+    }
+
+
 ACTION_DISPATCHERS = {
     "files.list": _exec_list,
     "files.search": _exec_search,
@@ -605,6 +1111,7 @@ ACTION_DISPATCHERS = {
     "files.delete": _exec_delete,
     "files.restore_backup": _exec_restore_backup,
     "commands.run": _exec_run_command,
+    "tasks.start": _exec_start_task,
 }
 
 
@@ -1137,7 +1644,7 @@ def pc_restart_tailremote(request: Request):
     if _is_access_denied(stop_res):
         detail = (
             "当前普通用户权限不足，请以管理员身份运行一次 "
-            r"D:\StudySoftwares\MusePcAgent\setup-tailremote-recovery.ps1 "
+            r"<MusePcAgent>\setup-tailremote-recovery.ps1 "
             "启用崩溃自愈与远控重启授权。"
         )
         log_audit("pc.restart_tailremote", "L1", "permission_required", ["TailRemote"], detail, client_ip)
@@ -1157,7 +1664,7 @@ def pc_restart_tailremote(request: Request):
     if _is_access_denied(start_res):
         detail = (
             "当前普通用户权限不足，请以管理员身份运行一次 "
-            r"D:\StudySoftwares\MusePcAgent\setup-tailremote-recovery.ps1 "
+            r"<MusePcAgent>\setup-tailremote-recovery.ps1 "
             "启用崩溃自愈与远控重启授权。"
         )
         log_audit("pc.restart_tailremote", "L1", "permission_required", ["TailRemote"], detail, client_ip)
@@ -1478,3 +1985,259 @@ def approvals_confirm(req: ConfirmApprovalRequest, request: Request) -> dict[str
 def audit_recent(limit: int = 30) -> dict[str, Any]:
     items = list_recent_audit(limit)
     return {"status": "ok", "count": len(items), "items": items}
+
+
+# -------------------- 异步后台任务路由 --------------------
+
+
+def _enrich_task_record(t: dict[str, Any]) -> dict[str, Any]:
+    out = dict(t)
+    if out.get("status") == "running" and out.get("started_ts"):
+        out["elapsed_sec"] = round(max(0.0, datetime.now(timezone.utc).timestamp() - float(out["started_ts"])), 1)
+    else:
+        out["elapsed_sec"] = out.get("duration_sec")
+    return out
+
+
+@app.post("/api/v1/tasks/start", dependencies=[Depends(verify_agent_secret)])
+def tasks_start(req: StartTaskRequest, request: Request):
+    resolved_cwd = _resolve_alias_path(req.cwd)
+    decision = evaluate_command(req.command, resolved_cwd, req.shell)
+    payload = req.model_dump()
+    payload["cwd"] = resolved_cwd
+    title_show = req.title.strip() or req.command[:60]
+    return _run_with_policy(
+        request,
+        "tasks.start",
+        decision,
+        payload,
+        f"后台任务 [{resolved_cwd}]: {title_show}",
+    )
+
+
+@app.get("/api/v1/tasks", dependencies=[Depends(verify_agent_secret)])
+def tasks_list(limit: int = 20) -> dict[str, Any]:
+    items = [_enrich_task_record(x) for x in list_background_tasks(limit)]
+    running_count = sum(1 for x in items if x.get("status") == "running")
+    return {"status": "ok", "count": len(items), "running_count": running_count, "items": items}
+
+
+@app.get("/api/v1/tasks/{task_id}", dependencies=[Depends(verify_agent_secret)])
+def tasks_detail(task_id: str, tail_lines: int = 35) -> dict[str, Any]:
+    rec = get_background_task(task_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"未找到后台任务: {task_id}")
+    out = _enrich_task_record(rec)
+    out["log_tail"] = _read_log_tail(rec.get("log_path") or "", tail_lines=tail_lines, max_chars=4000)
+    return {"status": "ok", "task": out}
+
+
+@app.post("/api/v1/tasks/{task_id}/stop", dependencies=[Depends(verify_agent_secret)])
+def tasks_stop(task_id: str, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else ""
+    tid = task_id.strip().upper()
+    rec = get_background_task(tid)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"未找到后台任务: {tid}")
+    if rec.get("status") != "running":
+        return {"status": rec.get("status"), "task_id": tid, "stopped": False, "detail": f"任务当前状态为 {rec.get('status')}，无需停止。"}
+
+    with _ACTIVE_TASKS_LOCK:
+        _STOPPED_TASK_IDS.add(tid)
+        proc = _ACTIVE_TASK_PROCS.get(tid)
+        pid = proc.pid if proc is not None else rec.get("pid")
+
+    killed = _terminate_proc_tree(pid)
+    finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    elapsed = round(max(0.0, datetime.now(timezone.utc).timestamp() - float(rec.get("started_ts") or 0)), 2)
+    update_background_task(
+        tid,
+        status="stopped",
+        finished_at=finished_at,
+        duration_sec=elapsed,
+        summary="用户主动停止任务",
+    )
+    log_audit("tasks.stop", "L1", "executed", [tid], f"停止后台任务 {tid} (pid={pid}, killed={killed})", client_ip)
+    return {"status": "stopped", "task_id": tid, "stopped": True, "pid": pid, "killed": killed}
+
+
+# -------------------- Antigravity 官方 CLI 强确认派活路由 --------------------
+
+
+@app.get("/api/v1/antigravity/status", dependencies=[Depends(verify_agent_secret)])
+def antigravity_status() -> dict[str, Any]:
+    agy = _inspect_antigravity_status()
+    pending = list_pending_dispatches()
+    running = [_enrich_task_record(x) for x in list_background_tasks(20) if x.get("kind") == "antigravity" and x.get("status") == "running"]
+    return {
+        "status": "ok",
+        "antigravity": agy,
+        "pending_dispatches": pending,
+        "running_tasks": running,
+    }
+
+
+@app.get("/api/v1/antigravity/pending", dependencies=[Depends(verify_agent_secret)])
+def antigravity_pending() -> dict[str, Any]:
+    items = list_pending_dispatches()
+    return {"status": "ok", "count": len(items), "items": items}
+
+
+@app.post("/api/v1/antigravity/propose", dependencies=[Depends(verify_agent_secret)])
+def antigravity_propose(req: AntigravityProposeRequest, request: Request):
+    """只生成待确认派活单，绝不直接启动 Antigravity。"""
+    client_ip = request.client.host if request.client else ""
+    resolved_cwd = _resolve_alias_path(req.cwd)
+    decision = evaluate_path_operation("write", [resolved_cwd])
+    if decision.level == "L3":
+        log_audit("antigravity.propose", "L3", "blocked_l3", decision.targets, f"{req.title} | {decision.reason}", client_ip)
+        raise HTTPException(status_code=403, detail=f"【L3 永久禁区拦截】{decision.reason}")
+
+    cwd_path = normalize_path(resolved_cwd)
+    if not cwd_path.exists() or not cwd_path.is_dir():
+        raise HTTPException(status_code=404, detail=f"项目目录不存在: {cwd_path}")
+
+    dispatch = create_agent_dispatch(
+        title=req.title.strip(),
+        cwd=str(cwd_path),
+        prompt=req.prompt.strip(),
+        model=req.model,
+        effort=req.effort,
+        reason=req.reason,
+        ttl_seconds=1800,
+    )
+    agy_info = _inspect_antigravity_status()
+    log_audit(
+        "antigravity.propose",
+        decision.level,
+        "pending_confirm",
+        [str(cwd_path)],
+        f"生成待确认派活单 {dispatch['dispatch_id']}：{dispatch['title']}",
+        client_ip,
+    )
+    return {
+        "status": "confirmation_required",
+        "dispatch_id": dispatch["dispatch_id"],
+        "title": dispatch["title"],
+        "cwd": dispatch["cwd"],
+        "prompt_preview": dispatch["prompt"][:300],
+        "expires_at": dispatch["expires_at"],
+        "agy_status": agy_info,
+        "message": (
+            f"已生成待确认派活单 {dispatch['dispatch_id']}，尚未启动 Antigravity。"
+            f"请先向用户询问：是否需要交给电脑上的 Antigravity 来操作实现？"
+            f"用户明确同意后才能调用确认接口或回复「确认派活 {dispatch['dispatch_id']}」。"
+        ),
+    }
+
+
+@app.post("/api/v1/antigravity/confirm", dependencies=[Depends(verify_agent_secret)])
+def antigravity_confirm(req: AntigravityConfirmRequest, request: Request):
+    """仅在用户明确确认后，才调用本机官方 agy CLI 启动后台任务。"""
+    client_ip = request.client.host if request.client else ""
+    if not req.user_confirmed:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "confirmation_required", "detail": "必须由用户明确确认（user_confirmed=true）后才能启动 Antigravity。"},
+        )
+
+    did = req.dispatch_id.strip().upper()
+    rec = get_agent_dispatch(did) if did else get_latest_pending_dispatch()
+    if not rec:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "not_found", "detail": "未找到有效（未过期）的待确认 Antigravity 派活单。"},
+        )
+
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if rec["status"] != "pending_confirm":
+        return JSONResponse(
+            status_code=409,
+            content={"status": "already_resolved", "dispatch_id": rec["dispatch_id"], "detail": f"派活单 {rec['dispatch_id']} 状态为 {rec['status']}，不可重复启动。"},
+        )
+    if now_ts > int(rec["expires_ts"]):
+        resolve_agent_dispatch(rec["dispatch_id"], "expired")
+        return JSONResponse(
+            status_code=410,
+            content={"status": "expired", "dispatch_id": rec["dispatch_id"], "detail": f"派活单 {rec['dispatch_id']} 已过期，请重新发起确认。"},
+        )
+
+    agy_info = _inspect_antigravity_status()
+    if not agy_info.get("installed"):
+        return JSONResponse(
+            status_code=424,
+            content={
+                "status": "not_installed",
+                "dispatch_id": rec["dispatch_id"],
+                "detail": f"本机尚未安装官方 agy CLI，派活单 {rec['dispatch_id']} 已保留。{agy_info.get('setup_hint', '')}",
+                "agy_status": agy_info,
+            },
+        )
+    if not agy_info.get("logged_in"):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "status": "not_logged_in",
+                "dispatch_id": rec["dispatch_id"],
+                "detail": f"本机 agy CLI 尚未登录 Google 账号，派活单 {rec['dispatch_id']} 已保留。{agy_info.get('setup_hint', '')}",
+                "agy_status": agy_info,
+            },
+        )
+
+    if not resolve_agent_dispatch(rec["dispatch_id"], "launching"):
+        return JSONResponse(
+            status_code=409,
+            content={"status": "conflict", "dispatch_id": rec["dispatch_id"], "detail": "派活单并发冲突，已被处理。"},
+        )
+
+    try:
+        launched = _launch_antigravity_task(rec)
+    except Exception as exc:
+        log_audit("antigravity.confirm", "L1", "failed", [rec["cwd"]], f"启动 {rec['dispatch_id']} 失败: {exc}", client_ip)
+        raise HTTPException(status_code=500, detail=f"启动 Antigravity 失败: {exc}")
+
+    # 回填 task_id 并将状态更新为 confirmed
+    with _db_update_dispatch_confirmed(rec["dispatch_id"], launched["task_id"]):
+        pass
+    log_audit(
+        "antigravity.confirm",
+        "L1",
+        "executed",
+        [rec["cwd"]],
+        f"用户确认启动 Antigravity {rec['dispatch_id']} -> {launched['task_id']}：{rec['title']}",
+        client_ip,
+    )
+    return {
+        "status": "started",
+        **launched,
+    }
+
+
+@contextmanager
+def _db_update_dispatch_confirmed(dispatch_id: str, task_id: str):
+    from storage import db_conn
+
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE agent_dispatches SET status = 'confirmed', task_id = ? WHERE dispatch_id = ?",
+            (task_id, dispatch_id),
+        )
+    yield
+
+
+@app.post("/api/v1/antigravity/cancel", dependencies=[Depends(verify_agent_secret)])
+def antigravity_cancel(req: AntigravityCancelRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else ""
+    did = req.dispatch_id.strip().upper()
+    rec = get_agent_dispatch(did) if did else get_latest_pending_dispatch()
+    if not rec:
+        return {"status": "not_found", "cancelled": False, "detail": "当前没有待取消的 Antigravity 派活单。"}
+    ok = resolve_agent_dispatch(rec["dispatch_id"], "cancelled")
+    if ok:
+        log_audit("antigravity.cancel", "L1", "executed", [rec["cwd"]], f"取消派活单 {rec['dispatch_id']}：{rec['title']}", client_ip)
+    return {
+        "status": "cancelled" if ok else rec["status"],
+        "cancelled": ok,
+        "dispatch_id": rec["dispatch_id"],
+        "title": rec["title"],
+    }

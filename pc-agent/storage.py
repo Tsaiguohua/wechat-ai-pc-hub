@@ -74,6 +74,40 @@ def init_db() -> None:
                 backup_path TEXT NOT NULL,
                 action TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS background_tasks (
+                task_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'shell',
+                title TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                command TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                pid INTEGER DEFAULT NULL,
+                returncode INTEGER DEFAULT NULL,
+                log_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_ts REAL NOT NULL,
+                finished_at TEXT DEFAULT NULL,
+                duration_sec REAL DEFAULT NULL,
+                summary TEXT DEFAULT '',
+                conversation_id TEXT DEFAULT '',
+                notify_wechat INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_dispatches (
+                dispatch_id TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                model TEXT DEFAULT '',
+                effort TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending_confirm',
+                task_id TEXT DEFAULT '',
+                resolved_at INTEGER DEFAULT NULL
+            );
             """
         )
 
@@ -307,3 +341,217 @@ def save_command_log(command: str, cwd: str, returncode: int, stdout: str, stder
     )
     log_path.write_text(content, encoding="utf-8", errors="replace")
     return log_path
+
+
+# -------------------- 后台长任务 & Antigravity 强确认派活单 --------------------
+
+_TASK_UPDATE_FIELDS = frozenset(
+    {"status", "pid", "returncode", "finished_at", "duration_sec", "summary", "conversation_id"}
+)
+
+
+def mark_stale_running_tasks_on_startup() -> int:
+    """服务重启时，把上次遗留的 running 任务标记为 interrupted。"""
+    with db_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE background_tasks
+            SET status = 'interrupted', finished_at = ?, summary = CASE
+                WHEN summary IS NULL OR summary = '' THEN '代理进程重启，任务状态中断'
+                ELSE summary
+            END
+            WHERE status = 'running'
+            """,
+            (_now_iso(),),
+        )
+        return cur.rowcount
+
+
+def create_background_task(
+    task_id: str,
+    kind: str,
+    title: str,
+    cwd: str,
+    command: str,
+    pid: Optional[int],
+    log_path: str,
+    notify_wechat: bool = True,
+) -> dict[str, Any]:
+    now_iso = _now_iso()
+    now_ts = datetime.now(timezone.utc).timestamp()
+    with db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO background_tasks (
+                task_id, kind, title, cwd, command, status, pid, log_path,
+                created_at, started_ts, notify_wechat
+            )
+            VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                kind,
+                title,
+                cwd,
+                command,
+                pid,
+                log_path,
+                now_iso,
+                now_ts,
+                1 if notify_wechat else 0,
+            ),
+        )
+    return get_background_task(task_id) or {}
+
+
+def update_background_task(task_id: str, **fields: Any) -> bool:
+    clean = {k: v for k, v in fields.items() if k in _TASK_UPDATE_FIELDS}
+    if not clean:
+        return False
+    sets = ", ".join(f"{k} = ?" for k in clean)
+    values = list(clean.values()) + [task_id.strip().upper()]
+    with db_conn() as conn:
+        cur = conn.execute(f"UPDATE background_tasks SET {sets} WHERE task_id = ?", values)
+        return cur.rowcount == 1
+
+
+def get_background_task(task_id: str) -> Optional[dict[str, Any]]:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM background_tasks WHERE task_id = ?",
+            (task_id.strip().upper(),),
+        ).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["notify_wechat"] = bool(d.get("notify_wechat"))
+    return d
+
+
+def list_background_tasks(limit: int = 20) -> list[dict[str, Any]]:
+    safe_limit = max(1, min(int(limit), 100))
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM background_tasks
+            ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_ts DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["notify_wechat"] = bool(d.get("notify_wechat"))
+        out.append(d)
+    return out
+
+
+def _format_dispatch_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "dispatch_id": row["dispatch_id"],
+        "created_at": datetime.fromtimestamp(row["created_at"]).astimezone().isoformat(timespec="seconds"),
+        "expires_at": datetime.fromtimestamp(row["expires_at"]).astimezone().isoformat(timespec="seconds"),
+        "expires_ts": row["expires_at"],
+        "title": row["title"],
+        "cwd": row["cwd"],
+        "prompt": row["prompt"],
+        "model": row["model"] or "",
+        "effort": row["effort"] or "",
+        "reason": row["reason"] or "",
+        "status": row["status"],
+        "task_id": row["task_id"] or "",
+    }
+
+
+def create_agent_dispatch(
+    title: str,
+    cwd: str,
+    prompt: str,
+    model: str = "",
+    effort: str = "",
+    reason: str = "",
+    ttl_seconds: int = 1800,
+) -> dict[str, Any]:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    expires_at = now_ts + max(60, int(ttl_seconds))
+    dispatch_id = "AGY-" + uuid.uuid4().hex[:8].upper()
+    with db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO agent_dispatches (
+                dispatch_id, created_at, expires_at, title, cwd, prompt,
+                model, effort, reason, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm')
+            """,
+            (
+                dispatch_id,
+                now_ts,
+                expires_at,
+                title[:120],
+                cwd,
+                prompt,
+                model.strip(),
+                effort.strip(),
+                reason[:400],
+            ),
+        )
+    return get_agent_dispatch(dispatch_id) or {}
+
+
+def get_agent_dispatch(dispatch_id: str) -> Optional[dict[str, Any]]:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_dispatches WHERE dispatch_id = ?",
+            (dispatch_id.strip().upper(),),
+        ).fetchone()
+    if not row:
+        return None
+    return _format_dispatch_row(row)
+
+
+def get_latest_pending_dispatch() -> Optional[dict[str, Any]]:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    with db_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM agent_dispatches
+            WHERE status = 'pending_confirm' AND expires_at >= ?
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (now_ts,),
+        ).fetchone()
+    if not row:
+        return None
+    return _format_dispatch_row(row)
+
+
+def list_pending_dispatches() -> list[dict[str, Any]]:
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    with db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM agent_dispatches
+            WHERE status = 'pending_confirm' AND expires_at >= ?
+            ORDER BY created_at DESC
+            """,
+            (now_ts,),
+        ).fetchall()
+    return [_format_dispatch_row(r) for r in rows]
+
+
+def resolve_agent_dispatch(dispatch_id: str, new_status: str, task_id: str = "") -> bool:
+    """原子更新待确认派活单状态，防止并发重复启动。"""
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    with db_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE agent_dispatches
+            SET status = ?, task_id = ?, resolved_at = ?
+            WHERE dispatch_id = ? AND status = 'pending_confirm'
+            """,
+            (new_status, task_id, now_ts, dispatch_id.strip().upper()),
+        )
+        return cur.rowcount == 1

@@ -38,6 +38,9 @@ logger = logging.getLogger("wecom_bot")
 DEFAULT_DB_PATH = "/var/lib/muse-pc-gateway/wecom_bot.db"
 MEDIA_TMP_DIR = Path(os.getenv("WECOM_MEDIA_TMP_DIR", "/var/lib/muse-pc-gateway/media"))
 _CURRENT_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_USER_ID", default="")
+_PROPOSED_DISPATCHES_THIS_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "_PROPOSED_DISPATCHES_THIS_TURN", default=None
+)
 
 
 def _get_active_user() -> str:
@@ -48,6 +51,8 @@ HELP_TEXT = """【0费用秒回（不花余额）】
 - 状态 / 睡眠 / 健康 / 日志
 - 截屏 / 截屏 窗口名 / 窗口 / 锁屏 / 重启远控（全屏或指定窗口高清截屏、自救重启）
 - 别名 / 撤销修改（常用目录别名本、一句话回滚上次电脑文件改动）
+- 进度 / 后台任务 / 任务日志 TASK-XXX / 停止任务 TASK-XXX
+- 确认派活 [AGY-XXX] / 取消派活 [AGY-XXX] / Antigravity状态（先确认再派活）
 - 存到电脑（把刚发给助理的微信文件存入 D:\\Inbox）
 - 帮助 / 重置对话（清空多轮上下文，保留长期记忆）
 - 帮我随手记一下 内容（直接上站且与Muse互通）
@@ -84,6 +89,11 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
      - **技术文章 (`publish_blog_article`)**：使用与知识库一致的完整 Markdown（可使用 `##`/`###` 目录标题、`**加粗**`、`- ` 列表、`>` 重点引用、表格、带语言标签的代码块）。
 4. search_knowledge_base / read_kb_page：查 6 套专业知识库和文章。
 5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（所有路径/cwd 均支持路径别名如 博客/下载/桌面/收件箱/工作目录/微信助手/健康SDK）；pc_send_file_to_wechat 将电脑文件发回手机（<=20MB 发微信，>20MB 自动走 Taildrop 直传手机）；pc_screenshot_to_wechat 支持全屏或按 window_query 指定窗口高清截屏并看图解错；pc_list_windows 列出当前可见窗口；pc_manage_aliases 维护常用目录别名本；pc_undo_last_edit 一句话撤销上次电脑修改（无需记 backup_id）；pc_lock_screen 一键锁屏；pc_restart_tailremote 重启 TailRemote 远控服务自救；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
+   - 后台长任务：耗时较长的编译、构建、测试或批处理脚本，优先调 `pc_start_background_task` 后台异步执行（立刻返回 TASK-XXX，跑完会自动微信汇报；用户可发「进度」「任务日志 TASK-XXX」「停止任务 TASK-XXX」查看或终止）。
+   - **Antigravity 派活铁律（只派 Antigravity，不用 Codex，必须先问用户确认）**：
+     - 简单查询、状态检查、单文件小改、日常短命令由你自己直接完成，**不要什么任务都推给 Antigravity**。
+     - 当任务涉及多文件编程开发、复杂重构/排错或用户要求交给 AI 开发时，**严禁直接启动**！必须先调用 `pc_propose_antigravity_task` 生成待确认单（`AGY-XXX`），然后向用户清楚列出**工作目录与准备做的事**，并明确提问：*“是否需要交给电脑上的 Antigravity 来操作实现？确认请回复「确认派活 AGY-XXX」（或直接说确认交给Antigravity），不用请回复「取消派活」。”*
+     - **只有在用户发下一条消息明确同意后**，才允许调用 `pc_confirm_antigravity_task(dispatch_id=..., user_confirmed=True)` 启动执行！
 6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
 7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
 
@@ -127,6 +137,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "pc_lock_screen", "description": "立即锁定Windows电脑屏幕", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_restart_tailremote", "description": "重启Windows电脑上的TailRemote远控服务并检查7443端口监听(远控卡死时自救)", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_save_recent_wechat_file", "description": "把用户最近发给微信的文件保存到电脑D:\\Inbox", "parameters": {"type": "object", "properties": {"target_dir": {"type": "string", "default": "D:\\Inbox"}, "custom_filename": {"type": "string", "default": ""}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_start_background_task", "description": "在电脑后台异步启动耗时命令(编译/构建/测试/脚本)，立刻返回TASK-ID，完成后自动推送微信通知", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}, "title": {"type": "string"}, "shell": {"type": "string", "enum": ["powershell", "cmd"], "default": "powershell"}, "timeout_seconds": {"type": "integer", "default": 1800}, "notify_wechat": {"type": "boolean", "default": True}}, "required": ["command", "cwd"]}}},
+    {"type": "function", "function": {"name": "pc_list_background_tasks", "description": "查看电脑后台运行中与最近完成的任务列表", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "default": 15}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_get_task_log", "description": "查看指定后台任务(TASK-XXX)状态与末尾日志", "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}, "tail_lines": {"type": "integer", "default": 35}}, "required": ["task_id"]}}},
+    {"type": "function", "function": {"name": "pc_stop_background_task", "description": "停止指定运行中的后台任务及其子进程", "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}}},
+    {"type": "function", "function": {"name": "pc_propose_antigravity_task", "description": "【仅生成提案，绝不启动执行】为复杂多文件开发/重构任务创建待用户确认的 Antigravity 派活单(AGY-XXX)，创建后必须询问用户是否确认交给电脑上的 Antigravity 实现", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "cwd": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string", "default": ""}, "effort": {"type": "string", "default": ""}, "reason": {"type": "string", "default": ""}}, "required": ["title", "cwd", "prompt"]}}},
+    {"type": "function", "function": {"name": "pc_confirm_antigravity_task", "description": "【仅限用户在后续消息明确同意后调用】确认并启动指定(或最新)待确认的 Antigravity 派活单；禁止在刚生成提案的同一轮内调用", "parameters": {"type": "object", "properties": {"dispatch_id": {"type": "string", "default": ""}, "user_confirmed": {"type": "boolean"}}, "required": ["user_confirmed"]}}},
+    {"type": "function", "function": {"name": "pc_cancel_antigravity_task", "description": "取消待确认的 Antigravity 派活单", "parameters": {"type": "object", "properties": {"dispatch_id": {"type": "string", "default": ""}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_antigravity_status", "description": "查看电脑上官方 Antigravity CLI 安装/登录状态及待确认/运行中派活单", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "manage_schedule", "description": "创建/查看/停用/删除定时提醒与定时任务", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete", "pause", "resume"]}, "title": {"type": "string"}, "schedule_type": {"type": "string", "enum": ["once", "daily", "weekly"]}, "action_type": {"type": "string", "enum": ["reminder", "fast_cmd", "ai_prompt"], "default": "reminder"}, "payload": {"type": "string", "description": "reminder写提醒正文; fast_cmd写状态/睡眠/日志; ai_prompt写提示词"}, "delay_minutes": {"type": "number"}, "run_at": {"type": "string", "description": "YYYY-MM-DD HH:MM 或 HH:MM"}, "time_of_day": {"type": "string", "description": "HH:MM"}, "weekdays": {"type": "string", "description": "1-7逗号分隔"}, "job_id": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_memory", "description": "保存/查看/删除用户长期个人记忆", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "delete"]}, "content": {"type": "string"}, "category": {"type": "string", "default": "general"}, "mem_id": {"type": "integer"}, "keyword": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "manage_todo", "description": "管理待办事项(添加/列出/完成/删除)", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["add", "list", "done", "delete"]}, "content": {"type": "string"}, "due_hint": {"type": "string"}, "todo_id": {"type": "integer"}, "keyword": {"type": "string"}, "include_done": {"type": "boolean", "default": False}}, "required": ["action"]}}},
@@ -602,6 +620,71 @@ async def _tool_pc_restart_tailremote(_: dict[str, Any]) -> dict[str, Any]:
     return await _call_pc_local_gateway("POST", "/api/v1/pc/restart_tailremote")
 
 
+async def _tool_pc_start_background_task(args: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("POST", "/api/v1/tasks/start", payload=args)
+
+
+async def _tool_pc_list_background_tasks(args: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("GET", "/api/v1/tasks", params={"limit": int(args.get("limit", 15))})
+
+
+async def _tool_pc_get_task_log(args: dict[str, Any]) -> dict[str, Any]:
+    tid = urllib.parse.quote(str(args["task_id"]).strip().upper(), safe="")
+    return await _call_pc_local_gateway("GET", f"/api/v1/tasks/{tid}", params={"tail_lines": int(args.get("tail_lines", 35))})
+
+
+async def _tool_pc_stop_background_task(args: dict[str, Any]) -> dict[str, Any]:
+    tid = urllib.parse.quote(str(args["task_id"]).strip().upper(), safe="")
+    return await _call_pc_local_gateway("POST", f"/api/v1/tasks/{tid}/stop")
+
+
+async def _tool_pc_propose_antigravity_task(args: dict[str, Any]) -> dict[str, Any]:
+    res = await _call_pc_local_gateway("POST", "/api/v1/antigravity/propose", payload=args)
+    did = str(res.get("dispatch_id") or "").strip().upper()
+    if did:
+        proposed = _PROPOSED_DISPATCHES_THIS_TURN.get()
+        if proposed is not None:
+            proposed.add(did)
+    return res
+
+
+async def _tool_pc_confirm_antigravity_task(args: dict[str, Any]) -> dict[str, Any]:
+    proposed = _PROPOSED_DISPATCHES_THIS_TURN.get() or set()
+    did = str(args.get("dispatch_id") or "").strip().upper()
+    # 代码级硬拦截：严禁在同一轮刚生成提案就未经用户回复确认直接启动 Antigravity
+    if proposed and (not did or did in proposed):
+        return {
+            "status": "blocked_same_turn",
+            "detail": (
+                "禁止在同一轮未经用户确认就自动派活给 Antigravity！"
+                "你必须先回复用户说明项目目录与准备做的任务，明确询问“是否需要交给电脑上的 Antigravity 来操作实现？”，"
+                "等用户发下一条微信确认后再执行。"
+            ),
+        }
+    if not bool(args.get("user_confirmed")):
+        return {
+            "status": "confirmation_required",
+            "detail": "必须先获得用户明确同意（user_confirmed=true）才能启动 Antigravity。",
+        }
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/antigravity/confirm",
+        payload={"dispatch_id": did, "user_confirmed": True},
+    )
+
+
+async def _tool_pc_cancel_antigravity_task(args: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/antigravity/cancel",
+        payload={"dispatch_id": str(args.get("dispatch_id") or "").strip().upper()},
+    )
+
+
+async def _tool_pc_antigravity_status(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("GET", "/api/v1/antigravity/status")
+
+
 async def _tool_pc_save_recent_wechat_file(args: dict[str, Any]) -> dict[str, Any]:
     uid = _get_active_user()
     cached = await asyncio.to_thread(file_parser.load_latest_inbox_file, uid)
@@ -809,6 +892,14 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "pc_lock_screen": _tool_pc_lock_screen,
     "pc_restart_tailremote": _tool_pc_restart_tailremote,
     "pc_save_recent_wechat_file": _tool_pc_save_recent_wechat_file,
+    "pc_start_background_task": _tool_pc_start_background_task,
+    "pc_list_background_tasks": _tool_pc_list_background_tasks,
+    "pc_get_task_log": _tool_pc_get_task_log,
+    "pc_stop_background_task": _tool_pc_stop_background_task,
+    "pc_propose_antigravity_task": _tool_pc_propose_antigravity_task,
+    "pc_confirm_antigravity_task": _tool_pc_confirm_antigravity_task,
+    "pc_cancel_antigravity_task": _tool_pc_cancel_antigravity_task,
+    "pc_antigravity_status": _tool_pc_antigravity_status,
     "manage_schedule": _tool_manage_schedule,
     "manage_memory": _tool_manage_memory,
     "manage_todo": _tool_manage_todo,
@@ -830,6 +921,15 @@ _FAST_RESTART_REMOTE_PHRASES = {"重启远控", "重启远程", "重启远控服
 _FAST_WINDOWS_PHRASES = {"窗口", "当前窗口", "打开的窗口", "窗口列表"}
 _FAST_ALIASES_PHRASES = {"别名", "路径别名", "常用目录", "目录别名"}
 _FAST_UNDO_PHRASES = {"撤销修改", "撤销上次修改", "撤销电脑修改", "回滚", "一键回滚", "撤销"}
+_FAST_PROGRESS_PHRASES = {"进度", "后台任务", "查看进度", "运行中任务", "任务列表", "看进度"}
+_FAST_AGY_STATUS_PHRASES = {"antigravity状态", "agy状态", "派活状态", "查看派活"}
+_FAST_TASK_LOG_RE = re.compile(r"^(?:任务日志|查看任务|看日志)\s+(TASK-[A-Za-z0-9]+)$", re.I)
+_FAST_TASK_STOP_RE = re.compile(r"^(?:停止任务|终止任务|取消后台任务)\s+(TASK-[A-Za-z0-9]+)$", re.I)
+_FAST_AGY_CONFIRM_RE = re.compile(
+    r"^(?:确认派活|同意派活|确认交给\s*antigravity|确认交给\s*agy)(?:\s+(AGY-[A-Za-z0-9]+))?$",
+    re.I,
+)
+_FAST_AGY_CANCEL_RE = re.compile(r"^(?:取消派活|不用派活|不要派活)(?:\s+(AGY-[A-Za-z0-9]+))?$", re.I)
 _FAST_WIN_SHOT_RE = re.compile(r"^(?:截屏|截图|截一下|看窗口)\s+(.{1,40})$")
 _FAST_SAVE_INBOX_PHRASES = {"存到电脑", "保存到电脑", "存电脑", "存进电脑"}
 _FAST_MEMORY_PHRASES = {"记忆", "我的记忆", "查看记忆", "长期记忆"}
@@ -1025,6 +1125,101 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
             return f"已一键撤销上次文件修改（0 Token）✅\n{res.get('restored_path') or res.get('original_path') or res.get('detail') or ''}".strip()
         return f"撤销失败或电脑不在线：{res.get('detail') or res}"
 
+    if clean in _FAST_PROGRESS_PHRASES:
+        t_res = await _call_pc_local_gateway("GET", "/api/v1/tasks", params={"limit": 8})
+        p_res = await _call_pc_local_gateway("GET", "/api/v1/antigravity/pending")
+        tasks = t_res.get("items") or []
+        pendings = p_res.get("items") or []
+        if not tasks and not pendings and t_res.get("status") == "error":
+            return f"查看进度失败或电脑不在线：{t_res.get('detail') or t_res}"
+        parts: list[str] = ["【后台任务与派活进度（0 Token）】"]
+        if pendings:
+            parts.append(f"⏳ 待你确认的 Antigravity 派活（{len(pendings)} 单）：")
+            for p in pendings[:5]:
+                parts.append(f"- {p['dispatch_id']} {p['title']} ({p['cwd']})")
+            parts.append("  回复「确认派活 AGY-XXX」启动，或「取消派活」放弃。")
+        if tasks:
+            icon = {"running": "🏃", "succeeded": "✅", "failed": "❌", "stopped": "⏹️", "timeout": "⏰", "interrupted": "⚠️"}
+            parts.append(f"📋 最近后台任务（运行中 {t_res.get('running_count', 0)} 个）：")
+            for x in tasks[:6]:
+                tag = "AGY" if x.get("kind") == "antigravity" else "CMD"
+                el = f"{x.get('elapsed_sec')}s" if x.get("elapsed_sec") is not None else "-"
+                parts.append(f"- {icon.get(x.get('status'), '•')} {x['task_id']} [{tag}|{x.get('status')}|{el}] {x.get('title', '')[:32]}")
+            parts.append("提示：发「任务日志 TASK-XXX」看输出，「停止任务 TASK-XXX」终止。")
+        else:
+            parts.append("暂无后台任务记录。")
+        return "\n".join(parts)
+
+    m_tlog = _FAST_TASK_LOG_RE.match(clean)
+    if m_tlog:
+        tid = m_tlog.group(1).upper()
+        res = await _call_pc_local_gateway("GET", f"/api/v1/tasks/{tid}", params={"tail_lines": 30})
+        t = res.get("task")
+        if not t:
+            return f"未找到任务 {tid} 或电脑不在线：{res.get('detail') or res}"
+        return (
+            f"任务 {t['task_id']} [{t.get('kind')}|{t.get('status')}]（耗时 {t.get('elapsed_sec', '-')}s）\n"
+            f"目录：{t.get('cwd')}\n"
+            f"--- 末尾日志 ---\n{(t.get('log_tail') or '（暂无输出）')[:1200]}"
+        )
+
+    m_tstop = _FAST_TASK_STOP_RE.match(clean)
+    if m_tstop:
+        tid = m_tstop.group(1).upper()
+        res = await _call_pc_local_gateway("POST", f"/api/v1/tasks/{tid}/stop")
+        if res.get("stopped"):
+            return f"已停止后台任务 {tid}（0 Token）⏹️"
+        return f"停止任务 {tid}：{res.get('detail') or res.get('status') or res}"
+
+    if clean.lower() in _FAST_AGY_STATUS_PHRASES:
+        res = await _call_pc_local_gateway("GET", "/api/v1/antigravity/status")
+        agy = res.get("antigravity") or {}
+        if not agy and res.get("status") == "error":
+            return f"查询 Antigravity 状态失败或电脑不在线：{res.get('detail') or res}"
+        st_line = (
+            f"已安装（{agy.get('version') or 'unknown'}）｜登录态：{'✅ 已登录' if agy.get('logged_in') else '⚠️ 未登录'}"
+            if agy.get("installed")
+            else "未安装"
+        )
+        pends = res.get("pending_dispatches") or []
+        runs = res.get("running_tasks") or []
+        lines = [
+            "【Antigravity 本机派活状态（0 Token）】",
+            f"agy CLI：{st_line}",
+            f"待确认派活单：{len(pends)} 个｜运行中任务：{len(runs)} 个",
+        ]
+        if agy.get("setup_hint"):
+            lines.append(f"提示：{agy['setup_hint']}")
+        for p in pends[:3]:
+            lines.append(f"- 待确认 {p['dispatch_id']}：{p['title']} ({p['cwd']})")
+        return "\n".join(lines)
+
+    m_agy_ok = _FAST_AGY_CONFIRM_RE.match(clean)
+    if m_agy_ok:
+        did = (m_agy_ok.group(1) or "").upper()
+        res = await _call_pc_local_gateway(
+            "POST",
+            "/api/v1/antigravity/confirm",
+            payload={"dispatch_id": did, "user_confirmed": True},
+        )
+        if res.get("status") == "started":
+            return (
+                f"🚀 已确认并启动本机 Antigravity！（0 Token）\n"
+                f"派活单：{res.get('dispatch_id')}\n"
+                f"后台任务：{res.get('task_id')}\n"
+                f"项目目录：{res.get('cwd')}\n"
+                f"完成后会自动发微信汇报结果，途中可发「进度」查看。"
+            )
+        return f"未能启动 Antigravity：{res.get('detail') or res}"
+
+    m_agy_no = _FAST_AGY_CANCEL_RE.match(clean)
+    if m_agy_no:
+        did = (m_agy_no.group(1) or "").upper()
+        res = await _call_pc_local_gateway("POST", "/api/v1/antigravity/cancel", payload={"dispatch_id": did})
+        if res.get("cancelled"):
+            return f"已取消待确认派活单 {res.get('dispatch_id')}（{res.get('title')}）（0 Token）。"
+        return res.get("detail") or f"派活单状态：{res.get('status')}"
+
     if clean in _FAST_SAVE_INBOX_PHRASES:
         ctx_tok = _CURRENT_USER_ID.set(user_id)
         try:
@@ -1199,6 +1394,10 @@ _PRO_MODE_RE = re.compile(r"^(?:深度思考|深度|pro)(?:\s*[:：,，]\s*|\s+)
 def _tool_progress_label(fn_name: str) -> str:
     if fn_name in {"web_search", "fetch_webpage"}:
         return "🔍 正在联网检索资料…"
+    if fn_name in {"pc_propose_antigravity_task", "pc_confirm_antigravity_task", "pc_cancel_antigravity_task", "pc_antigravity_status"}:
+        return "🤖 正在处理 Antigravity 派活状态…"
+    if fn_name in {"pc_start_background_task", "pc_list_background_tasks", "pc_get_task_log", "pc_stop_background_task"}:
+        return "⏳ 正在管理电脑后台任务…"
     if fn_name.startswith("pc_"):
         return "💻 正在连接 Windows 电脑执行操作…"
     if fn_name in {
@@ -1250,6 +1449,7 @@ async def _run_deepseek_agent(
 
     # 30分钟滑动窗口、最多6条历史；system 完全静态不变以命中 DeepSeek 前缀缓存
     ctx_token = _CURRENT_USER_ID.set(user_id)
+    proposed_token = _PROPOSED_DISPATCHES_THIS_TURN.set(set())
     history = _load_recent_history(user_id, limit=6, max_age_seconds=1800)
     now_str = datetime.now(timezone.utc).astimezone(hub_store.TZ_SH).strftime("%Y-%m-%d %H:%M")
     mem_summary = hub_store.get_compact_memory_summary(user_id, max_chars=450)
@@ -1546,6 +1746,7 @@ async def _run_deepseek_agent(
             except asyncio.CancelledError:
                 pass
         _CURRENT_USER_ID.reset(ctx_token)
+        _PROPOSED_DISPATCHES_THIS_TURN.reset(proposed_token)
 
     logger.info(
         "DeepSeek usage user=%s model=%s cache_hit=%d cache_miss=%d completion=%d",

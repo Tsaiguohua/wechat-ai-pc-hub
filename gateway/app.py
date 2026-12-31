@@ -260,6 +260,33 @@ class UploadInboxRequest(BaseModel):
     target_dir: str = Field(default=r"D:\Inbox")
 
 
+class StartTaskRequest(BaseModel):
+    command: str = Field(..., min_length=1, description="要在后台异步执行的 PowerShell 或 CMD 命令")
+    cwd: str = Field(..., min_length=1, description="工作目录绝对路径或路径别名")
+    title: str = Field(default="", max_length=120)
+    shell: Literal["powershell", "cmd"] = "powershell"
+    timeout_seconds: int = Field(default=1800, ge=10, le=7200)
+    notify_wechat: bool = True
+
+
+class AntigravityProposeRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    cwd: str = Field(..., min_length=1, description="项目工作目录绝对路径或路径别名")
+    prompt: str = Field(..., min_length=1, max_length=8000)
+    model: str = Field(default="", max_length=80)
+    effort: str = Field(default="", max_length=32)
+    reason: str = Field(default="", max_length=400)
+
+
+class AntigravityConfirmRequest(BaseModel):
+    dispatch_id: str = Field(default="", max_length=40)
+    user_confirmed: bool = False
+
+
+class AntigravityCancelRequest(BaseModel):
+    dispatch_id: str = Field(default="", max_length=40)
+
+
 # -------------------- 网关与服务器路由 --------------------
 
 
@@ -561,6 +588,51 @@ async def approvals_confirm(req: ConfirmApprovalRequest):
 @app.get("/api/v1/audit/recent", dependencies=[Depends(verify_gateway_key)], summary="查看电脑端最近操作与测试执行审计日志")
 async def audit_recent(limit: int = 30):
     return await _forward_to_pc("GET", "/api/v1/audit/recent", params={"limit": limit}, timeout=15.0)
+
+
+@app.post("/api/v1/tasks/start", dependencies=[Depends(verify_gateway_key)], summary="在电脑后台异步启动耗时命令（立刻返回 TASK-ID，完成后自动微信通知）")
+async def tasks_start(req: StartTaskRequest):
+    return await _forward_to_pc("POST", "/api/v1/tasks/start", payload=req.model_dump(), timeout=20.0)
+
+
+@app.get("/api/v1/tasks", dependencies=[Depends(verify_gateway_key)], summary="查看电脑后台运行中及最近任务列表")
+async def tasks_list(limit: int = 20):
+    return await _forward_to_pc("GET", "/api/v1/tasks", params={"limit": limit}, timeout=15.0)
+
+
+@app.get("/api/v1/tasks/{task_id}", dependencies=[Depends(verify_gateway_key)], summary="查看指定后台任务详情与末尾日志")
+async def tasks_detail(task_id: str, tail_lines: int = 35):
+    return await _forward_to_pc("GET", f"/api/v1/tasks/{task_id}", params={"tail_lines": tail_lines}, timeout=15.0)
+
+
+@app.post("/api/v1/tasks/{task_id}/stop", dependencies=[Depends(verify_gateway_key)], summary="停止指定后台任务及其子进程树")
+async def tasks_stop(task_id: str):
+    return await _forward_to_pc("POST", f"/api/v1/tasks/{task_id}/stop", timeout=20.0)
+
+
+@app.get("/api/v1/antigravity/status", dependencies=[Depends(verify_gateway_key)], summary="查看本机官方 agy CLI 安装/登录状态与待确认派活单")
+async def antigravity_status():
+    return await _forward_to_pc("GET", "/api/v1/antigravity/status", timeout=20.0)
+
+
+@app.get("/api/v1/antigravity/pending", dependencies=[Depends(verify_gateway_key)], summary="查看当前待确认的 Antigravity 派活提案")
+async def antigravity_pending():
+    return await _forward_to_pc("GET", "/api/v1/antigravity/pending", timeout=15.0)
+
+
+@app.post("/api/v1/antigravity/propose", dependencies=[Depends(verify_gateway_key)], summary="生成 Antigravity 待确认派活单（仅提议，不自动执行）")
+async def antigravity_propose(req: AntigravityProposeRequest):
+    return await _forward_to_pc("POST", "/api/v1/antigravity/propose", payload=req.model_dump(), timeout=20.0)
+
+
+@app.post("/api/v1/antigravity/confirm", dependencies=[Depends(verify_gateway_key)], summary="在用户明确确认后启动本机 Antigravity 执行派活单")
+async def antigravity_confirm(req: AntigravityConfirmRequest):
+    return await _forward_to_pc("POST", "/api/v1/antigravity/confirm", payload=req.model_dump(), timeout=25.0)
+
+
+@app.post("/api/v1/antigravity/cancel", dependencies=[Depends(verify_gateway_key)], summary="取消待确认的 Antigravity 派活单")
+async def antigravity_cancel(req: AntigravityCancelRequest):
+    return await _forward_to_pc("POST", "/api/v1/antigravity/cancel", payload=req.model_dump(), timeout=15.0)
 
 
 class MailItem(BaseModel):
