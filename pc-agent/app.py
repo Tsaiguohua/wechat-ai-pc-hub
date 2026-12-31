@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import ctypes.wintypes
 import fnmatch
 import hmac
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -31,10 +33,13 @@ from storage import (
     create_file_backup,
     create_pending_approval,
     get_backup_record,
+    get_data_dir,
+    get_latest_backup_record,
     get_pending_approval,
     init_db,
     list_pending_approvals,
     list_recent_audit,
+    list_recent_backups,
     log_audit,
     mark_approval_status,
     save_command_log,
@@ -114,11 +119,25 @@ class ReadRequest(BaseModel):
 
 
 class DownloadRawRequest(BaseModel):
-    path: str = Field(..., description="要回传的原始文件绝对路径（限制 <= 20 MB）")
+    path: str = Field(..., description="要回传的文件路径或别名（<= 20 MB 走微信，> 20 MB 自动走 Taildrop）")
+    auto_taildrop: bool = Field(default=True, description="超过 20 MB 时是否自动切换 Taildrop 直传手机")
+    taildrop_peer: str = Field(default="", description="可选：指定 Taildrop 目标设备名")
+
+
+class SendTaildropRequest(BaseModel):
+    path: str = Field(..., description="要通过 Taildrop 直传的文件路径或别名")
+    peer: str = Field(default="", description="可选：目标设备名，默认自动选在线手机")
+
+
+class PathAliasManageRequest(BaseModel):
+    action: Literal["list", "set", "delete"] = Field(default="list")
+    alias: str = Field(default="", max_length=40)
+    path: str = Field(default="", max_length=500)
 
 
 class ScreenshotRequest(BaseModel):
     all_screens: bool = Field(default=False, description="是否捕获全部多屏画面（默认仅主屏）")
+    window_query: str = Field(default="", description="可选：仅截取指定窗口（如 VS Code、Chrome、Keil、微信）")
     max_width: int = Field(default=1920, ge=480, le=3840)
     quality: int = Field(default=82, ge=30, le=95)
 
@@ -668,10 +687,332 @@ def pc_status() -> dict[str, Any]:
     }
 
 
+# -------------------- 路径别名本 / Taildrop / 指定窗口截屏辅助 --------------------
+
+_TAILSCALE_CLI_CANDIDATES = (
+    r"C:\Program Files\Tailscale\tailscale.exe",
+    r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+)
+
+_WINDOW_QUERY_ALIASES: dict[str, tuple[str, ...]] = {
+    "vscode": ("code.exe", "visual studio code"),
+    "vs code": ("code.exe", "visual studio code"),
+    "code": ("code.exe", "visual studio code"),
+    "浏览器": ("chrome.exe", "msedge.exe", "firefox.exe", "chrome", "edge"),
+    "chrome": ("chrome.exe", "google chrome"),
+    "edge": ("msedge.exe", "microsoft edge"),
+    "终端": ("windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe"),
+    "powershell": ("powershell.exe", "pwsh.exe", "windowsterminal.exe"),
+    "cmd": ("cmd.exe", "windowsterminal.exe"),
+    "微信": ("weixin.exe", "wechat.exe", "微信"),
+    "wechat": ("weixin.exe", "wechat.exe", "微信"),
+    "keil": ("uv4.exe", "keil", "uvision"),
+    "资源管理器": ("explorer.exe",),
+    "桌面": ("explorer.exe",),
+    "记事本": ("notepad.exe",),
+}
+
+
+def _default_path_aliases() -> dict[str, str]:
+    home = Path.home()
+    return {
+        "桌面": str(home / "Desktop"),
+        "desktop": str(home / "Desktop"),
+        "下载": str(home / "Downloads"),
+        "downloads": str(home / "Downloads"),
+        "文档": str(home / "Documents"),
+        "documents": str(home / "Documents"),
+        "收件箱": r"D:\Inbox",
+        "inbox": r"D:\Inbox",
+    }
+
+
+def _aliases_file_path() -> Path:
+    return get_data_dir() / "path_aliases.json"
+
+
+def _load_path_aliases() -> dict[str, str]:
+    aliases = _default_path_aliases()
+    fp = _aliases_file_path()
+    if fp.exists():
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    sk = str(k).strip()
+                    sv = str(v).strip()
+                    if sk and sv:
+                        aliases[sk] = sv
+        except Exception:
+            pass
+    return aliases
+
+
+def _save_path_aliases(aliases: dict[str, str]) -> None:
+    fp = _aliases_file_path()
+    fp.write_text(json.dumps(aliases, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _resolve_alias_path(raw_path: str) -> str:
+    if not raw_path or not raw_path.strip():
+        return raw_path
+    text = raw_path.strip()
+    if text.startswith("\\\\"):
+        return text
+    # 已是绝对盘符路径则直接返回
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return text
+
+    cleaned = text.lstrip("@").strip()
+    parts = cleaned.replace("/", "\\").split("\\", 1)
+    head = parts[0].strip()
+    tail = parts[1].lstrip("\\") if len(parts) > 1 else ""
+    if not head:
+        return raw_path
+
+    aliases = _load_path_aliases()
+    head_low = head.lower()
+    for alias_name, target_dir in aliases.items():
+        if alias_name.lower() == head_low:
+            base = target_dir.rstrip("\\/")
+            return f"{base}\\{tail}" if tail else base
+    return raw_path
+
+
+def _find_tailscale_exe() -> Optional[str]:
+    for cand in _TAILSCALE_CLI_CANDIDATES:
+        if Path(cand).exists():
+            return cand
+    found = shutil.which("tailscale") or shutil.which("tailscale.exe")
+    return found
+
+
+def _detect_taildrop_peer(requested_peer: str = "") -> str:
+    if requested_peer and requested_peer.strip():
+        return requested_peer.strip().rstrip(":")
+    env_peer = os.getenv("TAILDROP_DEFAULT_PEER", "").strip()
+    if env_peer:
+        return env_peer.rstrip(":")
+
+    ts_exe = _find_tailscale_exe()
+    if not ts_exe:
+        return ""
+    try:
+        proc = subprocess.run(
+            [ts_exe, "status", "--json"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=8,
+        )
+        if proc.returncode != 0:
+            return ""
+        data = json.loads(proc.stdout)
+        peers = list((data.get("Peer") or {}).values())
+        # 优先选择手机（android / ios）且在线的设备
+        ranked = sorted(
+            peers,
+            key=lambda p: (
+                0 if str(p.get("OS") or "").lower() in ("android", "ios") else 1,
+                0 if p.get("Online") else 1,
+            ),
+        )
+        for peer in ranked:
+            os_name = str(peer.get("OS") or "").lower()
+            if os_name in ("android", "ios"):
+                host = str(peer.get("HostName") or "").strip()
+                dns = str(peer.get("DNSName") or "").split(".")[0].strip()
+                if dns or host:
+                    return dns or host
+        for peer in ranked:
+            if peer.get("Online"):
+                host = str(peer.get("HostName") or "").strip()
+                dns = str(peer.get("DNSName") or "").split(".")[0].strip()
+                if dns or host:
+                    return dns or host
+    except Exception:
+        return ""
+    return ""
+
+
+def _send_file_via_taildrop(target: Path, requested_peer: str = "") -> dict[str, Any]:
+    ts_exe = _find_tailscale_exe()
+    if not ts_exe:
+        return {"sent": False, "via": "taildrop", "detail": "本机未找到 tailscale.exe"}
+    peer = _detect_taildrop_peer(requested_peer)
+    if not peer:
+        return {"sent": False, "via": "taildrop", "detail": "未找到可用的 Taildrop 目标设备（手机/其他电脑）"}
+
+    size_bytes = target.stat().st_size
+    size_mb = round(size_bytes / (1024 * 1024), 2)
+    try:
+        proc = subprocess.run(
+            [ts_exe, "file", "cp", str(target), f"{peer}:"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return {"sent": False, "via": "taildrop", "peer": peer, "size_mb": size_mb, "detail": f"Taildrop 发送超时（{size_mb} MB → {peer}）"}
+    except Exception as exc:
+        return {"sent": False, "via": "taildrop", "peer": peer, "size_mb": size_mb, "detail": str(exc)}
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[:300]
+        return {"sent": False, "via": "taildrop", "peer": peer, "size_mb": size_mb, "detail": f"Taildrop 发送失败：{err}"}
+
+    return {
+        "sent": True,
+        "via": "taildrop",
+        "peer": peer,
+        "filename": target.name,
+        "size_bytes": size_bytes,
+        "size_mb": size_mb,
+        "path": str(target),
+        "detail": f"已通过 Taildrop 直传至 {peer}（{size_mb} MB）",
+    }
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _list_visible_windows() -> list[dict[str, Any]]:
+    _enable_dpi_awareness()
+    user32 = ctypes.windll.user32
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
+    results: list[dict[str, Any]] = []
+
+    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if not title or title in {"Program Manager", "Settings", "Windows Input Experience"}:
+                return True
+
+            # 跳过被 DWM 挂起/隐藏的 UWP 幽灵窗口
+            if dwmapi is not None:
+                cloaked = ctypes.c_int(0)
+                if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                    if cloaked.value != 0:
+                        return True
+
+            rect = ctypes.wintypes.RECT()
+            got_rect = False
+            if dwmapi is not None:
+                if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+                    got_rect = True
+            if not got_rect:
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            minimized = bool(user32.IsIconic(hwnd))
+            if not minimized and (w < 120 or h < 80):
+                return True
+
+            pid = ctypes.wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            proc_name = ""
+            if pid.value:
+                try:
+                    proc_name = psutil.Process(pid.value).name()
+                except Exception:
+                    proc_name = ""
+
+            results.append(
+                {
+                    "hwnd": int(hwnd),
+                    "title": title,
+                    "process": proc_name,
+                    "pid": int(pid.value),
+                    "minimized": minimized,
+                    "rect": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
+                    "width": int(w),
+                    "height": int(h),
+                }
+            )
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(_callback), 0)
+    return results
+
+
+def _match_window(windows: list[dict[str, Any]], query: str) -> Optional[dict[str, Any]]:
+    q = query.strip().lower()
+    if not q:
+        return None
+    hints = list(_WINDOW_QUERY_ALIASES.get(q, ()))
+    # 标题完全/包含匹配优先
+    for w in windows:
+        if q in w["title"].lower():
+            return w
+    # 进程名或别名关键词匹配
+    for w in windows:
+        pl = w["process"].lower()
+        tl = w["title"].lower()
+        if q in pl:
+            return w
+        if any(h in pl or h in tl for h in hints):
+            return w
+    return None
+
+
 @app.post("/api/v1/pc/screenshot", dependencies=[Depends(verify_agent_secret)])
 def pc_screenshot(req: ScreenshotRequest, request: Request):
     client_ip = request.client.host if request.client else ""
-    img = ImageGrab.grab(all_screens=req.all_screens)
+    captured_window = ""
+    if req.window_query and req.window_query.strip():
+        windows = _list_visible_windows()
+        target_win = _match_window(windows, req.window_query)
+        if not target_win:
+            names = [f"{w['title']} ({w['process']})" for w in windows[:10]]
+            raise HTTPException(
+                status_code=404,
+                detail=f"未找到匹配「{req.window_query}」的可见窗口。当前窗口：{'; '.join(names) or '无'}",
+            )
+        hwnd = target_win["hwnd"]
+        user32 = ctypes.windll.user32
+        dwmapi = getattr(ctypes.windll, "dwmapi", None)
+        if target_win["minimized"]:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.25)
+        try:
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.18)
+        except Exception:
+            pass
+        rect = ctypes.wintypes.RECT()
+        got_rect = False
+        if dwmapi is not None and dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+            got_rect = True
+        if not got_rect:
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        bbox = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        if bbox[2] - bbox[0] < 50 or bbox[3] - bbox[1] < 50:
+            raise HTTPException(status_code=409, detail=f"窗口「{target_win['title']}」当前尺寸异常，无法截取")
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        captured_window = target_win["title"]
+    else:
+        img = ImageGrab.grab(all_screens=req.all_screens)
+
     if img.mode != "RGB":
         img = img.convert("RGB")
     if img.width > req.max_width:
@@ -681,15 +1022,60 @@ def pc_screenshot(req: ScreenshotRequest, request: Request):
     img.save(buf, format="JPEG", quality=req.quality, optimize=True)
     raw = buf.getvalue()
     fname = f"pc_screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
-    log_audit("pc.screenshot", "L1", "executed", [fname], f"截取电脑桌面 {img.width}x{img.height} ({len(raw)} bytes)", client_ip)
-    return Response(
-        content=raw,
-        media_type="image/jpeg",
-        headers={
-            "X-Original-Filename": fname,
-            "X-Image-Dimensions": f"{img.width}x{img.height}",
-        },
-    )
+    desc = f"截取窗口「{captured_window}」" if captured_window else "截取电脑桌面"
+    log_audit("pc.screenshot", "L1", "executed", [captured_window or fname], f"{desc} {img.width}x{img.height} ({len(raw)} bytes)", client_ip)
+    headers = {
+        "X-Original-Filename": fname,
+        "X-Image-Dimensions": f"{img.width}x{img.height}",
+    }
+    if captured_window:
+        headers["X-Captured-Window"] = urllib.parse.quote(captured_window)
+    return Response(content=raw, media_type="image/jpeg", headers=headers)
+
+
+@app.get("/api/v1/pc/windows", dependencies=[Depends(verify_agent_secret)])
+def pc_windows() -> dict[str, Any]:
+    wins = _list_visible_windows()
+    return {"status": "ok", "count": len(wins), "windows": wins}
+
+
+@app.get("/api/v1/pc/aliases", dependencies=[Depends(verify_agent_secret)])
+def pc_aliases_get() -> dict[str, Any]:
+    aliases = _load_path_aliases()
+    return {"status": "ok", "count": len(aliases), "aliases": aliases}
+
+
+@app.post("/api/v1/pc/aliases", dependencies=[Depends(verify_agent_secret)])
+def pc_aliases_manage(req: PathAliasManageRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else ""
+    aliases = _load_path_aliases()
+    if req.action == "list":
+        return {"status": "ok", "count": len(aliases), "aliases": aliases}
+
+    name = req.alias.strip().lstrip("@")
+    if not name:
+        raise HTTPException(status_code=400, detail="alias 不能为空")
+
+    if req.action == "delete":
+        removed = aliases.pop(name, None)
+        if removed is None:
+            for k in list(aliases.keys()):
+                if k.lower() == name.lower():
+                    removed = aliases.pop(k)
+                    name = k
+                    break
+        if removed is None:
+            raise HTTPException(status_code=404, detail=f"未找到别名: {name}")
+        _save_path_aliases(aliases)
+        log_audit("pc.aliases", "L1", "executed", [name], f"删除路径别名 {name} -> {removed}", client_ip)
+        return {"status": "ok", "action": "delete", "alias": name, "aliases": aliases}
+
+    resolved_target = _resolve_alias_path(req.path)
+    p = normalize_path(resolved_target)
+    aliases[name] = str(p)
+    _save_path_aliases(aliases)
+    log_audit("pc.aliases", "L1", "executed", [name, str(p)], f"设置路径别名 {name} -> {p}", client_ip)
+    return {"status": "ok", "action": "set", "alias": name, "path": str(p), "aliases": aliases}
 
 
 def _inspect_tailremote_status() -> dict[str, Any]:
@@ -798,48 +1184,74 @@ def pc_restart_tailremote(request: Request):
 @app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_agent_secret)])
 def files_upload_inbox(req: UploadInboxRequest, request: Request):
     safe_name = _safe_inbox_filename(req.filename)
-    dst_preview = str(normalize_path(req.target_dir) / safe_name)
+    target_dir = _resolve_alias_path(req.target_dir)
+    dst_preview = str(normalize_path(target_dir) / safe_name)
     decision = evaluate_path_operation("write", [dst_preview])
-    return _run_with_policy(request, "files.upload_inbox", decision, req.model_dump(), f"存入微信接收文件 {dst_preview}")
+    payload = req.model_dump()
+    payload["target_dir"] = target_dir
+    return _run_with_policy(request, "files.upload_inbox", decision, payload, f"存入微信接收文件 {dst_preview}")
 
 
 @app.post("/api/v1/files/list", dependencies=[Depends(verify_agent_secret)])
 def files_list(req: ListRequest, request: Request):
-    decision = evaluate_path_operation("read", [req.path])
-    return _run_with_policy(request, "files.list", decision, req.model_dump(), f"列出目录 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("read", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.list", decision, payload, f"列出目录 {resolved}")
 
 
 @app.post("/api/v1/files/search", dependencies=[Depends(verify_agent_secret)])
 def files_search(req: SearchRequest, request: Request):
-    decision = evaluate_path_operation("read", [req.root_path])
-    return _run_with_policy(request, "files.search", decision, req.model_dump(), f"搜索目录 {req.root_path}")
+    resolved = _resolve_alias_path(req.root_path)
+    decision = evaluate_path_operation("read", [resolved])
+    payload = req.model_dump()
+    payload["root_path"] = resolved
+    return _run_with_policy(request, "files.search", decision, payload, f"搜索目录 {resolved}")
 
 
 @app.post("/api/v1/files/read", dependencies=[Depends(verify_agent_secret)])
 def files_read(req: ReadRequest, request: Request):
-    decision = evaluate_path_operation("read", [req.path])
-    return _run_with_policy(request, "files.read", decision, req.model_dump(), f"读取文件 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("read", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.read", decision, payload, f"读取文件 {resolved}")
 
 
 @app.post("/api/v1/files/download_raw", dependencies=[Depends(verify_agent_secret)])
 def files_download_raw(req: DownloadRawRequest, request: Request):
     client_ip = request.client.host if request.client else ""
-    decision = evaluate_path_operation("read", [req.path])
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("read", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
     gated = _handle_policy_gate(
         decision,
         "files.download_raw",
-        req.model_dump(),
-        f"下载原始文件回传微信 {req.path}",
+        payload,
+        f"下载原始文件回传微信 {resolved}",
         client_ip,
     )
     if gated is not None:
         return gated
 
-    target = normalize_path(req.path)
+    target = normalize_path(resolved)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail=f"文件不存在: {target}")
     size_bytes = target.stat().st_size
     if size_bytes > 20 * 1024 * 1024:
+        if req.auto_taildrop:
+            td = _send_file_via_taildrop(target, req.taildrop_peer)
+            log_audit(
+                "files.send_taildrop",
+                decision.level,
+                "executed" if td.get("sent") else "failed",
+                decision.targets,
+                f"超20MB自动Taildrop {target} ({size_bytes} bytes) -> {td.get('peer', '?')}",
+                client_ip,
+            )
+            return JSONResponse(status_code=200 if td.get("sent") else 502, content={"status": "ok" if td.get("sent") else "error", **td})
         raise HTTPException(
             status_code=413,
             detail=f"文件大小 {round(size_bytes / (1024 * 1024), 2)} MB 超过企业微信 20 MB 单文件发送上限",
@@ -850,7 +1262,7 @@ def files_download_raw(req: DownloadRawRequest, request: Request):
         decision.level,
         "executed",
         decision.targets,
-        f"下载原始文件 {req.path} ({size_bytes} bytes)",
+        f"下载原始文件 {resolved} ({size_bytes} bytes)",
         client_ip,
     )
     return FileResponse(
@@ -864,34 +1276,81 @@ def files_download_raw(req: DownloadRawRequest, request: Request):
     )
 
 
+@app.post("/api/v1/files/send_taildrop", dependencies=[Depends(verify_agent_secret)])
+def files_send_taildrop(req: SendTaildropRequest, request: Request):
+    client_ip = request.client.host if request.client else ""
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("read", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    gated = _handle_policy_gate(
+        decision,
+        "files.send_taildrop",
+        payload,
+        f"Taildrop 直传文件 {resolved}",
+        client_ip,
+    )
+    if gated is not None:
+        return gated
+    target = normalize_path(resolved)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"文件不存在: {target}")
+    td = _send_file_via_taildrop(target, req.peer)
+    log_audit(
+        "files.send_taildrop",
+        decision.level,
+        "executed" if td.get("sent") else "failed",
+        decision.targets,
+        f"Taildrop 直传 {target} -> {td.get('peer', '?')}",
+        client_ip,
+    )
+    return JSONResponse(status_code=200 if td.get("sent") else 502, content={"status": "ok" if td.get("sent") else "error", **td})
+
+
 @app.post("/api/v1/files/write", dependencies=[Depends(verify_agent_secret)])
 def files_write(req: WriteRequest, request: Request):
-    decision = evaluate_path_operation("write", [req.path])
-    return _run_with_policy(request, "files.write", decision, req.model_dump(), f"写入文件 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("write", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.write", decision, payload, f"写入文件 {resolved}")
 
 
 @app.post("/api/v1/files/patch", dependencies=[Depends(verify_agent_secret)])
 def files_patch(req: PatchRequest, request: Request):
-    decision = evaluate_path_operation("write", [req.path])
-    return _run_with_policy(request, "files.patch", decision, req.model_dump(), f"修改片段 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("write", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.patch", decision, payload, f"修改片段 {resolved}")
 
 
 @app.post("/api/v1/files/mkdir", dependencies=[Depends(verify_agent_secret)])
 def files_mkdir(req: MkdirRequest, request: Request):
-    decision = evaluate_path_operation("write", [req.path])
-    return _run_with_policy(request, "files.mkdir", decision, req.model_dump(), f"新建目录 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("write", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.mkdir", decision, payload, f"新建目录 {resolved}")
 
 
 @app.post("/api/v1/files/move", dependencies=[Depends(verify_agent_secret)])
 def files_move(req: MoveRequest, request: Request):
-    decision = evaluate_path_operation("write", [req.src, req.dst])
-    return _run_with_policy(request, "files.move", decision, req.model_dump(), f"移动/重命名 {req.src} -> {req.dst}")
+    r_src = _resolve_alias_path(req.src)
+    r_dst = _resolve_alias_path(req.dst)
+    decision = evaluate_path_operation("write", [r_src, r_dst])
+    payload = req.model_dump()
+    payload["src"] = r_src
+    payload["dst"] = r_dst
+    return _run_with_policy(request, "files.move", decision, payload, f"移动/重命名 {r_src} -> {r_dst}")
 
 
 @app.post("/api/v1/files/copy", dependencies=[Depends(verify_agent_secret)])
 def files_copy(req: CopyRequest, request: Request):
-    d_read = evaluate_path_operation("read", [req.src])
-    d_write = evaluate_path_operation("write", [req.dst])
+    r_src = _resolve_alias_path(req.src)
+    r_dst = _resolve_alias_path(req.dst)
+    d_read = evaluate_path_operation("read", [r_src])
+    d_write = evaluate_path_operation("write", [r_dst])
     if d_read.level == "L3":
         decision = d_read
     elif d_write.level == "L3":
@@ -901,13 +1360,40 @@ def files_copy(req: CopyRequest, request: Request):
         decision = PolicyDecision("L2", "；".join(reasons), d_read.targets + d_write.targets)
     else:
         decision = PolicyDecision("L1", "常规文件备份复制（免验证）", d_read.targets + d_write.targets)
-    return _run_with_policy(request, "files.copy", decision, req.model_dump(), f"复制文件 {req.src} -> {req.dst}")
+    payload = req.model_dump()
+    payload["src"] = r_src
+    payload["dst"] = r_dst
+    return _run_with_policy(request, "files.copy", decision, payload, f"复制文件 {r_src} -> {r_dst}")
 
 
 @app.post("/api/v1/files/delete", dependencies=[Depends(verify_agent_secret)])
 def files_delete(req: DeleteRequest, request: Request):
-    decision = evaluate_path_operation("write", [req.path])
-    return _run_with_policy(request, "files.delete", decision, req.model_dump(), f"软删除移入回收区 {req.path}")
+    resolved = _resolve_alias_path(req.path)
+    decision = evaluate_path_operation("write", [resolved])
+    payload = req.model_dump()
+    payload["path"] = resolved
+    return _run_with_policy(request, "files.delete", decision, payload, f"软删除移入回收区 {resolved}")
+
+
+@app.get("/api/v1/files/backups", dependencies=[Depends(verify_agent_secret)])
+def files_backups(limit: int = 10) -> dict[str, Any]:
+    items = list_recent_backups(limit)
+    return {"status": "ok", "count": len(items), "items": items}
+
+
+@app.post("/api/v1/files/undo_last", dependencies=[Depends(verify_agent_secret)])
+def files_undo_last(request: Request):
+    rec = get_latest_backup_record()
+    if not rec:
+        return {"status": "empty", "detail": "暂无可撤销的电脑文件修改备份记录。"}
+    decision = evaluate_path_operation("write", [rec["original_path"]])
+    return _run_with_policy(
+        request,
+        "files.restore_backup",
+        decision,
+        {"backup_id": rec["backup_id"]},
+        f"一键撤销上次修改 {rec['backup_id']} -> {rec['original_path']}",
+    )
 
 
 @app.post("/api/v1/files/restore_backup", dependencies=[Depends(verify_agent_secret)])
@@ -927,13 +1413,16 @@ def files_restore_backup(req: RestoreBackupRequest, request: Request):
 
 @app.post("/api/v1/commands/run", dependencies=[Depends(verify_agent_secret)])
 def commands_run(req: RunCommandRequest, request: Request):
-    decision = evaluate_command(req.command, req.cwd, req.shell)
+    resolved_cwd = _resolve_alias_path(req.cwd)
+    decision = evaluate_command(req.command, resolved_cwd, req.shell)
+    payload = req.model_dump()
+    payload["cwd"] = resolved_cwd
     return _run_with_policy(
         request,
         "commands.run",
         decision,
-        req.model_dump(),
-        f"执行命令 [{req.cwd}]: {req.command[:100]}",
+        payload,
+        f"执行命令 [{resolved_cwd}]: {req.command[:100]}",
     )
 
 

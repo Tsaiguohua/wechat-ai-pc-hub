@@ -230,12 +230,26 @@ class ConfirmApprovalRequest(BaseModel):
 
 
 class SendFileToWechatRequest(BaseModel):
-    path: str = Field(..., description="Windows 电脑上的文件绝对路径（<= 20 MB）")
+    path: str = Field(..., description="Windows 电脑上的文件路径或别名（<= 20 MB 走微信，> 20 MB 自动走 Taildrop）")
+    auto_taildrop: bool = Field(default=True, description="超过 20 MB 时是否自动走 Taildrop 直传手机")
+    taildrop_peer: str = Field(default="", description="可选：指定 Taildrop 目标设备名")
     to_user: Optional[str] = Field(default=None, description="可选：企业微信接收账号，默认 WECOM_TO_USER")
+
+
+class SendTaildropRequest(BaseModel):
+    path: str = Field(..., description="Windows 电脑上的文件路径或别名")
+    peer: str = Field(default="", description="可选：目标设备名")
+
+
+class PathAliasManageRequest(BaseModel):
+    action: Literal["list", "set", "delete"] = Field(default="list")
+    alias: str = Field(default="", max_length=40)
+    path: str = Field(default="", max_length=500)
 
 
 class ScreenshotToWechatRequest(BaseModel):
     all_screens: bool = Field(default=False, description="是否抓取全部多屏画面")
+    window_query: str = Field(default="", description="可选：仅截取指定窗口（如 VS Code、Chrome、Keil、微信）")
     analyze: bool = Field(default=False, description="是否顺带用 DeepSeek-V4.1-Flash 识图总结截屏内容")
     to_user: Optional[str] = Field(default=None)
 
@@ -424,12 +438,21 @@ async def files_restore_backup(req: RestoreBackupRequest):
 async def files_send_to_wechat(req: SendFileToWechatRequest):
     url = _pc_agent_url("/api/v1/files/download_raw")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=6.0)) as client:
-            resp = await client.post(url, headers=_pc_agent_headers(), json={"path": req.path})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(310.0, connect=6.0)) as client:
+            resp = await client.post(
+                url,
+                headers=_pc_agent_headers(),
+                json={
+                    "path": req.path,
+                    "auto_taildrop": req.auto_taildrop,
+                    "taildrop_peer": req.taildrop_peer,
+                },
+            )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Windows 电脑当前不在线或 Tailscale 不可达: {exc}")
 
-    if resp.status_code != 200:
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if resp.status_code != 200 or "application/json" in ctype:
         try:
             body = resp.json()
         except Exception:
@@ -446,8 +469,12 @@ async def files_send_to_wechat(req: SendFileToWechatRequest):
 async def pc_screenshot_to_wechat(req: ScreenshotToWechatRequest):
     url = _pc_agent_url("/api/v1/pc/screenshot")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=6.0)) as client:
-            resp = await client.post(url, headers=_pc_agent_headers(), json={"all_screens": req.all_screens})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=6.0)) as client:
+            resp = await client.post(
+                url,
+                headers=_pc_agent_headers(),
+                json={"all_screens": req.all_screens, "window_query": req.window_query},
+            )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Windows 电脑当前不在线或 Tailscale 不可达: {exc}")
 
@@ -456,6 +483,8 @@ async def pc_screenshot_to_wechat(req: ScreenshotToWechatRequest):
 
     fname = resp.headers.get("x-original-filename") or "pc_screenshot.jpg"
     dims = resp.headers.get("x-image-dimensions") or ""
+    raw_win = resp.headers.get("x-captured-window") or ""
+    captured_win = urllib.parse.unquote(raw_win) if raw_win else ""
     send_res = await asyncio.to_thread(send_wechat_file, resp.content, fname, req.to_user)
 
     vision_summary = ""
@@ -468,6 +497,7 @@ async def pc_screenshot_to_wechat(req: ScreenshotToWechatRequest):
     return {
         "status": "ok" if send_res.get("sent") else "not_sent",
         "dimensions": dims,
+        "captured_window": captured_win,
         "vision_summary": vision_summary,
         **send_res,
     }
@@ -481,6 +511,31 @@ async def pc_lock():
 @app.post("/api/v1/pc/restart_tailremote", dependencies=[Depends(verify_gateway_key)], summary="重启 Windows 电脑 TailRemote 远控服务以自救恢复")
 async def pc_restart_tailremote():
     return await _forward_to_pc("POST", "/api/v1/pc/restart_tailremote", timeout=25.0)
+
+
+@app.get("/api/v1/pc/windows", dependencies=[Depends(verify_gateway_key)], summary="列出 Windows 电脑当前可见窗口")
+async def pc_windows():
+    return await _forward_to_pc("GET", "/api/v1/pc/windows", timeout=15.0)
+
+
+@app.get("/api/v1/pc/aliases", dependencies=[Depends(verify_gateway_key)], summary="查看常用目录路径别名本")
+async def pc_aliases_get():
+    return await _forward_to_pc("GET", "/api/v1/pc/aliases", timeout=15.0)
+
+
+@app.post("/api/v1/pc/aliases", dependencies=[Depends(verify_gateway_key)], summary="管理常用目录路径别名本")
+async def pc_aliases_manage(req: PathAliasManageRequest):
+    return await _forward_to_pc("POST", "/api/v1/pc/aliases", payload=req.model_dump(), timeout=15.0)
+
+
+@app.post("/api/v1/files/undo_last", dependencies=[Depends(verify_gateway_key)], summary="一键撤销最近一次电脑文件修改")
+async def files_undo_last():
+    return await _forward_to_pc("POST", "/api/v1/files/undo_last", timeout=20.0)
+
+
+@app.post("/api/v1/files/send_taildrop", dependencies=[Depends(verify_gateway_key)], summary="通过 Taildrop 直传大文件到手机/设备")
+async def files_send_taildrop(req: SendTaildropRequest):
+    return await _forward_to_pc("POST", "/api/v1/files/send_taildrop", payload=req.model_dump(), timeout=315.0)
 
 
 @app.post("/api/v1/files/upload_inbox", dependencies=[Depends(verify_gateway_key)], summary="将微信接收或外部文件安全存入 Windows D:\\Inbox")

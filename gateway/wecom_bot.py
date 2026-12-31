@@ -46,7 +46,8 @@ def _get_active_user() -> str:
 
 HELP_TEXT = """【0费用秒回（不花余额）】
 - 状态 / 睡眠 / 健康 / 日志
-- 截屏 / 锁屏 / 重启远控（一键看桌面原图、锁屏或重启 TailRemote 自救）
+- 截屏 / 截屏 窗口名 / 窗口 / 锁屏 / 重启远控（全屏或指定窗口高清截屏、自救重启）
+- 别名 / 撤销修改（常用目录别名本、一句话回滚上次电脑文件改动）
 - 存到电脑（把刚发给助理的微信文件存入 D:\\Inbox）
 - 帮助 / 重置对话（清空多轮上下文，保留长期记忆）
 - 帮我随手记一下 内容（直接上站且与Muse互通）
@@ -82,7 +83,7 @@ SYSTEM_PROMPT = """你是用户的私人电脑、阿里云、博客知识库、�
      - **随手记 (`create_memo`)**：必须自动提炼 2~5 个精准标签，既写在首行标题后（例如 `矩阵乘法与 Peak Performance 笔记 #矩阵乘法 #性能优化 #C++ #Cache`），又以不带 `#` 的数组传入 `tags` 参数（`tags` 必填）；正文对齐随手记卡片风格，**不要使用 `#` / `##` / `###` 标题语法**，改用首行标题 + `**1. 小节名**` + `- ` 列表 + `>` 重点引用 + 表格 + 带语言标签的代码块（如 ```cpp / ```python / ```bash）。
      - **技术文章 (`publish_blog_article`)**：使用与知识库一致的完整 Markdown（可使用 `##`/`###` 目录标题、`**加粗**`、`- ` 列表、`>` 重点引用、表格、带语言标签的代码块）。
 4. search_knowledge_base / read_kb_page：查 6 套专业知识库和文章。
-5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（backup_id 可回滚）；pc_send_file_to_wechat 可将电脑 <=20MB 文件发回微信；pc_screenshot_to_wechat 实时桌面截屏并可看图解错；pc_lock_screen 一键锁屏；pc_restart_tailremote 重启 TailRemote 远控服务自救；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
+5. pc_* 工具：操作 Windows 文件、跑 D盘测试、查看日志（所有路径/cwd 均支持路径别名如 博客/下载/桌面/收件箱/工作目录/微信助手/健康SDK）；pc_send_file_to_wechat 将电脑文件发回手机（<=20MB 发微信，>20MB 自动走 Taildrop 直传手机）；pc_screenshot_to_wechat 支持全屏或按 window_query 指定窗口高清截屏并看图解错；pc_list_windows 列出当前可见窗口；pc_manage_aliases 维护常用目录别名本；pc_undo_last_edit 一句话撤销上次电脑修改（无需记 backup_id）；pc_lock_screen 一键锁屏；pc_restart_tailremote 重启 TailRemote 远控服务自救；pc_save_recent_wechat_file 将微信收到的最近文件存入电脑。
 6. manage_schedule：设置/查看/停用/删除定时提醒、定时巡检或定时 AI 任务（once/daily/weekly；纯提醒用 reminder，查状态或睡眠用 fast_cmd，需搜索汇总用 ai_prompt）。
 7. manage_memory / manage_todo / manage_expense：长期个人记忆本、待办清单与消费记账汇总。
 
@@ -118,8 +119,11 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "pc_run_command", "description": "在电脑执行命令并记日志", "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}, "shell": {"type": "string", "enum": ["powershell", "cmd"], "default": "powershell"}, "timeout_seconds": {"type": "integer", "default": 60}}, "required": ["command", "cwd"]}}},
     {"type": "function", "function": {"name": "pc_audit_recent", "description": "查电脑最近操作与测试日志", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 15}}, "required": []}}},
     {"type": "function", "function": {"name": "pc_confirm_approval", "description": "用6位TOTP动态码放行L2审批单", "parameters": {"type": "object", "properties": {"request_id": {"type": "string"}, "totp_code": {"type": "string"}}, "required": ["request_id", "totp_code"]}}},
-    {"type": "function", "function": {"name": "pc_send_file_to_wechat", "description": "提取电脑<=20MB文件并直接发到微信", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {"name": "pc_screenshot_to_wechat", "description": "截取电脑桌面画面发到微信(可附带视觉看图分析)", "parameters": {"type": "object", "properties": {"all_screens": {"type": "boolean", "default": False}, "analyze": {"type": "boolean", "default": False}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_send_file_to_wechat", "description": "提取电脑文件发回手机(支持路径别名如 下载/foo.pdf；<=20MB直发微信，>20MB自动走Taildrop直传手机)", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "auto_taildrop": {"type": "boolean", "default": True}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "pc_screenshot_to_wechat", "description": "截取电脑全屏或指定窗口发到微信(可附带视觉看图分析)", "parameters": {"type": "object", "properties": {"all_screens": {"type": "boolean", "default": False}, "window_query": {"type": "string", "description": "可选：只截指定窗口如 VS Code、Chrome、Keil、微信"}, "analyze": {"type": "boolean", "default": False}}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_list_windows", "description": "列出电脑当前可见窗口标题与进程名", "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {"name": "pc_manage_aliases", "description": "查看/添加/删除常用目录路径别名本", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "set", "delete"]}, "alias": {"type": "string"}, "path": {"type": "string"}}, "required": ["action"]}}},
+    {"type": "function", "function": {"name": "pc_undo_last_edit", "description": "一键撤销最近一次电脑文件修改(自动取最新backup_id回滚)", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_lock_screen", "description": "立即锁定Windows电脑屏幕", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_restart_tailremote", "description": "重启Windows电脑上的TailRemote远控服务并检查7443端口监听(远控卡死时自救)", "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {"name": "pc_save_recent_wechat_file", "description": "把用户最近发给微信的文件保存到电脑D:\\Inbox", "parameters": {"type": "object", "properties": {"target_dir": {"type": "string", "default": "D:\\Inbox"}, "custom_filename": {"type": "string", "default": ""}}, "required": []}}},
@@ -546,7 +550,11 @@ async def _tool_pc_send_file_to_wechat(args: dict[str, Any]) -> dict[str, Any]:
     return await _call_pc_local_gateway(
         "POST",
         "/api/v1/files/send_to_wechat",
-        payload={"path": args["path"], "to_user": _get_active_user()},
+        payload={
+            "path": args["path"],
+            "auto_taildrop": bool(args.get("auto_taildrop", True)),
+            "to_user": _get_active_user(),
+        },
     )
 
 
@@ -556,10 +564,34 @@ async def _tool_pc_screenshot_to_wechat(args: dict[str, Any]) -> dict[str, Any]:
         "/api/v1/pc/screenshot_to_wechat",
         payload={
             "all_screens": bool(args.get("all_screens", False)),
+            "window_query": str(args.get("window_query") or "").strip(),
             "analyze": bool(args.get("analyze", False)),
             "to_user": _get_active_user(),
         },
     )
+
+
+async def _tool_pc_list_windows(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("GET", "/api/v1/pc/windows")
+
+
+async def _tool_pc_manage_aliases(args: dict[str, Any]) -> dict[str, Any]:
+    act = str(args.get("action") or "list").strip().lower()
+    if act == "list":
+        return await _call_pc_local_gateway("GET", "/api/v1/pc/aliases")
+    return await _call_pc_local_gateway(
+        "POST",
+        "/api/v1/pc/aliases",
+        payload={
+            "action": act,
+            "alias": str(args.get("alias") or "").strip(),
+            "path": str(args.get("path") or "").strip(),
+        },
+    )
+
+
+async def _tool_pc_undo_last_edit(_: dict[str, Any]) -> dict[str, Any]:
+    return await _call_pc_local_gateway("POST", "/api/v1/files/undo_last")
 
 
 async def _tool_pc_lock_screen(_: dict[str, Any]) -> dict[str, Any]:
@@ -771,6 +803,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] 
     "pc_confirm_approval": _tool_pc_confirm_approval,
     "pc_send_file_to_wechat": _tool_pc_send_file_to_wechat,
     "pc_screenshot_to_wechat": _tool_pc_screenshot_to_wechat,
+    "pc_list_windows": _tool_pc_list_windows,
+    "pc_manage_aliases": _tool_pc_manage_aliases,
+    "pc_undo_last_edit": _tool_pc_undo_last_edit,
     "pc_lock_screen": _tool_pc_lock_screen,
     "pc_restart_tailremote": _tool_pc_restart_tailremote,
     "pc_save_recent_wechat_file": _tool_pc_save_recent_wechat_file,
@@ -792,6 +827,10 @@ _FAST_JOBS_PHRASES = {"任务", "定时任务", "查看任务", "提醒列表"}
 _FAST_SCREENSHOT_PHRASES = {"截屏", "截图", "电脑截屏", "电脑截图", "看屏幕", "看电脑屏幕"}
 _FAST_LOCK_PHRASES = {"锁屏", "锁定电脑", "一键锁屏", "电脑锁屏"}
 _FAST_RESTART_REMOTE_PHRASES = {"重启远控", "重启远程", "重启远控服务", "重启TailRemote", "重启tailremote"}
+_FAST_WINDOWS_PHRASES = {"窗口", "当前窗口", "打开的窗口", "窗口列表"}
+_FAST_ALIASES_PHRASES = {"别名", "路径别名", "常用目录", "目录别名"}
+_FAST_UNDO_PHRASES = {"撤销修改", "撤销上次修改", "撤销电脑修改", "回滚", "一键回滚", "撤销"}
+_FAST_WIN_SHOT_RE = re.compile(r"^(?:截屏|截图|截一下|看窗口)\s+(.{1,40})$")
 _FAST_SAVE_INBOX_PHRASES = {"存到电脑", "保存到电脑", "存电脑", "存进电脑"}
 _FAST_MEMORY_PHRASES = {"记忆", "我的记忆", "查看记忆", "长期记忆"}
 _FAST_TODO_PHRASES = {"待办", "我的待办", "查看待办", "待办清单"}
@@ -950,6 +989,41 @@ async def _try_fast_command(user_id: str, text: str) -> str | None:
         if res.get("status") == "permission_required":
             return f"暂缺启停 TailRemote 权限：{res.get('detail')}"
         return f"重启远控失败或电脑不在线：{res.get('detail') or res}"
+
+    if clean in _FAST_WINDOWS_PHRASES:
+        res = await _tool_pc_list_windows({})
+        wins = res.get("windows") or []
+        if not wins:
+            return f"未检测到可见窗口或电脑不在线（{res.get('detail', '无')}）。"
+        lines = [f"- {w.get('title', '')[:45]} ({w.get('process', '')})" for w in wins[:12]]
+        return f"当前电脑可见窗口（共 {len(wins)} 个，0 Token）：\n" + "\n".join(lines) + "\n提示：发「截屏 窗口名」即可只截该窗口。"
+
+    win_shot_m = _FAST_WIN_SHOT_RE.match(clean)
+    if win_shot_m:
+        wquery = win_shot_m.group(1).strip()
+        res = await _tool_pc_screenshot_to_wechat({"all_screens": False, "window_query": wquery, "analyze": False})
+        if res.get("sent"):
+            label = res.get("captured_window") or wquery
+            return f"已截取窗口「{label}」（{res.get('dimensions', '')}）并发送原图到微信（0 Token）！"
+        return f"指定窗口截屏失败：{res.get('detail') or res.get('reason') or res}"
+
+    if clean in _FAST_ALIASES_PHRASES:
+        res = await _tool_pc_manage_aliases({"action": "list"})
+        aliases = res.get("aliases") or {}
+        if not aliases:
+            return f"暂无路径别名或电脑不在线（{res.get('detail', '无')}）。"
+        lines = [f"- {k} → {v}" for k, v in aliases.items()]
+        return f"常用目录别名本（共 {len(aliases)} 项，0 Token）：\n" + "\n".join(lines)
+
+    if clean in _FAST_UNDO_PHRASES:
+        res = await _tool_pc_undo_last_edit({})
+        if res.get("status") == "empty":
+            return res.get("detail") or "暂无可撤销的修改备份。"
+        if res.get("status") == "approval_required":
+            return f"上次修改涉及敏感/C盘路径，需动态码审批：{res.get('request_id')} {res.get('reason')}"
+        if res.get("status") in ("ok", "restored"):
+            return f"已一键撤销上次文件修改（0 Token）✅\n{res.get('restored_path') or res.get('original_path') or res.get('detail') or ''}".strip()
+        return f"撤销失败或电脑不在线：{res.get('detail') or res}"
 
     if clean in _FAST_SAVE_INBOX_PHRASES:
         ctx_tok = _CURRENT_USER_ID.set(user_id)

@@ -262,6 +262,26 @@ def get_backup_record(backup_id: str) -> Optional[dict[str, str]]:
     return dict(row)
 
 
+def get_latest_backup_record() -> Optional[dict[str, str]]:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM backups ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        return None
+    return dict(row)
+
+
+def list_recent_backups(limit: int = 10) -> list[dict[str, str]]:
+    safe_limit = max(1, min(int(limit), 50))
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM backups ORDER BY rowid DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def soft_delete_to_trash(target: Path) -> Path:
     """将文件或目录移入 _MuseTrash 回收站，避免误删不可逆。"""
     trash_root = get_data_dir() / "_MuseTrash"
